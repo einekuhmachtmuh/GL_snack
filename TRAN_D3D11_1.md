@@ -699,7 +699,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 ### Phase 4 — Instanced 3D snake
 
 - 建立固定 cube vertex/index buffer。
-- 建立最大容量為 946 instances 的 dynamic instance buffer。
+- 建立最大容量為 945 instances 的 dynamic instance buffer。蛇節數與 berry instance 的總和不會超過棋盤格數；滿盤時沒有 berry。
 - 由 GameState 產生 snake + berry instance data。
 - 加入 depth test、法線、簡單 directional lighting、orthographic top-down camera。
 - snake 全節同色，berry 為紅色方塊。
@@ -746,7 +746,7 @@ Renderer／Win32 integration 測試：
 - 最小化、restore、遮蔽、視窗暴露後仍可正確重繪。
 - D3D device／shader／buffer 任一初始化失敗時，清理先前成功建立的物件。
 - close 時先釋放 renderer 和 HDC，再 DestroyWindow。
-- 長度 945 的極端測試不會超出 instance buffer 容量（實際滿盤時遊戲狀態為 WON）。
+- 長度 945 的極端測試不會超出 945 instances 的容量（實際滿盤時遊戲狀態為 WON，沒有 berry instance）。
 
 ## 13. 實作時應避免的方向
 
