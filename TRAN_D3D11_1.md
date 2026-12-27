@@ -162,7 +162,7 @@ typedef enum Direction {
 避免每個 tick 配置／釋放記憶體是合理的，但不能以指標鏈結或固定 200 節陣列取代完整容量與狀態管理。此遊戲的棋盤大小已知，最簡單且可靠的做法是：
 
 - 遊戲核心：靜態固定大小陣列、索引與 bitset。
-- Renderer：建立一次固定容量 GPU instance buffer，重複 Map/Unmap 更新內容。
+- Renderer：建立一次固定容量 GPU instance buffer；每幀以一次 WRITE_DISCARD Map/Unmap 更新完整 instance batch。
 - D3D11 COM 物件：只在 renderer 初始化、resize、shutdown 建立／釋放；不得每一節蛇身每一幀建立 COM object。
 - 不使用每 tick `malloc/free`，也不必使用全域指標鏈結串列。
 
@@ -463,7 +463,7 @@ WRITE_DISCARD 使舊內容可視為 undefined；runtime/driver 可以透過 reso
 D3D11.1 NO_OVERWRITE 的使用邊界：
 
 - D3D11_MAP_WRITE_NO_OVERWRITE 的契約是應用程式不得覆寫 GPU 仍可能讀取的區域；它不是更快的 WRITE_DISCARD。
-- D3D11.1 對 dynamic constant buffer 與 dynamic-buffer SRV 的 NO_OVERWRITE 支援須查 D3D11_FEATURE_DATA_D3D11_OPTIONS 相應欄位；這不代表所有 resource type 或 bind flag 都能使用。
+- Dynamic vertex/index buffer 的 NO_OVERWRITE 原本就是 D3D11 的更新模式；D3D11.1 額外擴展至 dynamic constant buffer 與 dynamic-buffer SRV，這兩種新增用途須查 D3D11_FEATURE_DATA_D3D11_OPTIONS 相應欄位。不可把擴展能力套用到其他 resource type 或 bind flag。
 - 本遊戲每幀只有一個連續 instance batch，沒有多個 producer 逐段 append 的需求；第一版不使用 NO_OVERWRITE，也不建立 query ring 追蹤 instance buffer 子區段。
 - 只有未來出現多個不相鄰 batch，且 profiler 顯示 WRITE_DISCARD/Map 成為可重現瓶頸時，才設計 append allocator；屆時必須證明 NO_OVERWRITE 寫入範圍與 GPU in-flight 範圍不重疊，並先查 capability。
 - D3D11_COPY_DISCARD／D3D11_COPY_NO_OVERWRITE 是 CopySubresourceRegion1／UpdateSubresource1 的 copy/update flags，不能與 D3D11_MAP enum 混用。本遊戲沒有理由以 copy path 取代直接 Map instance buffer。
@@ -472,7 +472,7 @@ Constant buffer：
 
 - 先使用一個固定大小、16-byte 對齊的 scene constant buffer；C 結構用 sizeof、offsetof、_Static_assert 驗證欄位與總長度。
 - 每幀只更新真正改變的 camera/view-projection 常數；棋盤尺寸、cube 尺寸、固定光照參數可留在不變欄位。
-- D3D11.1 ConstantBufferOffsetting／*SetConstantBuffers1 的 offset/range 以 16-byte constants 為單位且有對齊限制。單一小型 cbuffer 不需要 constant-buffer suballocation，因此不採用此功能。
+- D3D11.1 ConstantBufferOffsetting／*SetConstantBuffers1 的 offset/range 以 16-byte constants 為單位，起始 offset 需符合 16-constant（256-byte）邊界及 API 的 range 限制。單一小型 cbuffer 不需要 constant-buffer suballocation，因此不採用此功能。
 - 不把 cbuffer packing 規則套用到 instance vertex buffer；兩者是不同 ABI。
 
 ### 6.6 Pipeline state 與 draw submission
