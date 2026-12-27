@@ -53,7 +53,7 @@ node *tail;
 - 走訪時比較的是 `t_node->pos_x/y` 與 **目前的** `head->pos_x/y`。
 - 沒有把 `t_pos` 與蛇身每一節比較。
 
-所以程式目前並沒有根據「四個頂點」做幾何碰撞；`is_turn` 和 `turn` 是一種嘗試減少走訪次數的轉角標記策略。即使它的概念是把蛇身視為轉角構成的折線／多邊形，也沒有在程式中完成對下一個格點的完整判斷。
+所以程式目前並沒有根據「四個頂點」做幾何碰撞；`is_turn` 和 `turn` 是一種嘗試減少走訪次數的轉角標記策略。即使它的概念是把蛇身視為轉角構成的折線／多邊形，也沒有在程式中完成對下一個格點的完整判斷。\n\n「蛇死亡時的形狀一定只有四個頂點」這個幾何前提本身也不成立。一般蛇身是沿格點路徑排列的多個單位方格之聯集；路徑可有任意多個轉角，外邊界可能有多個凹角與凸角。若將四頂點理解為整條蛇的 axis-aligned bounding rectangle，該矩形只是一個包圍盒，會把蛇實際未佔用的區域也包含進去，可能造成 false positive；若四頂點意指蛇身實際外輪廓，則一般不會只有四點。除非另行施加「蛇身永遠是單一矩形」之類限制，否則四頂點不足以表示碰撞形狀。
 
 具體失效方式：
 
@@ -145,7 +145,7 @@ typedef enum Direction {
 - `spawn_berry()` 沒有確保 berry 不在蛇身上，且未處理棋盤已滿。
 - `rand()` 未呼叫 `srand()`，不同執行工作階段可能得到相同序列。這不影響碰撞正確性，但應決定是否要可重現 seed。
 - `abs`、`rand`、`RAND_MAX` 應明確包含 `<stdlib.h>`；不能依賴其他標頭的間接宣告。
-- `inline` 在不同 C 語言標準／GCC inline linkage 語意下容易造成困惑。重寫先用 `static` 小函式，是否 inline 交給最佳化器。
+- `inline` 在不同 C 語言標準／GCC inline linkage 語意下容易造成困惑。重寫先用 `static` 小函式，是否 inline 交給最佳化器。\n- `register` 提示在現代 GCC 最佳化下沒有可依賴的效能保證；重寫時移除，交由 compiler optimizer 決定暫存器配置。
 - 舊版以 `printf` 報錯，但 `-mwindows` GUI 子系統沒有一般 console 視窗，錯誤可能看不到。應改用 `OutputDebugStringW`、log 檔或必要時 `MessageBoxW`。
 - `WM_PAINT` 只做 BeginPaint/EndPaint，沒有真正重繪場景；暴露、恢復視窗、遊戲結束等狀態不保證顯示正確。
 - 沒有處理 window resize / viewport 更新。新版本即使初期固定視窗，也應正確處理 `WM_SIZE` 和最小化。
