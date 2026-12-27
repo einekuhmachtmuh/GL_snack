@@ -690,29 +690,61 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 6. 測試硬體 driver 建立失敗時的錯誤路徑；若提供 WARP fallback，UI 必須清楚顯示目前使用 WARP。
 7. 若使用 runtime shader compile，特別確認 `d3dcompiler_47.dll` 可載入；否則應改用 embedded bytecode 或提供合法的系統相依部署說明。
 
-## 10. 效能與記憶體政策
+## 10. 效能、低層級優化與量測政策
 
-| 項目 | 原始程式 | 新方案 |
+### 10.1 本 workload 的實際成本模型
+
+棋盤只有 945 格，最大 draw instance 數也只有 945。CPU 遊戲核心每個 tick 的工作量極小；GPU 只處理少量 cube triangles。最可能影響體感的因素通常是 Present/vsync、訊息迴圈空轉、CPU/GPU 同步、driver overhead 或 resize/視窗狀態，而不是 ALU、texture bandwidth、groupshared 或 shader occupancy。
+
+因此「侵略性優化」定義為：消除不必要的 allocation、resource creation、draw call、Map 次數、pipeline state churn、busy wait 和同步等待；不等於堆疊更多 D3D11.1 API。
+
+### 10.2 必須採用的優化
+
+1. CPU game core：固定容量 ring buffer + occupancy bitset；碰撞 O(1)，不在 tick 配置 heap。
+2. Render batching：一份 cube VB/IB，一個 instance stream，一次 instanced draw（board geometry 可另一次 draw）。
+3. GPU resource lifetime：初始化建立，resize 僅重建 size-dependent resources，shutdown 統一 Release；不在 frame/tick 建立 COM object。
+4. Dynamic upload：一幀一個連續 instance batch，Map WRITE_DISCARD 一次、寫入有效資料、Unmap 一次；不做多次小 Map。
+5. Static data：immutable cube/board geometry、固定 pipeline state、固定 shader；不把不變資料反覆上傳。
+6. Presentation：Windows 10/11 使用 flip-model swap chain，初始雙 buffer、Present(1, 0)；不使用 GDI/OpenGL 混合繪製同一 HWND。
+7. Frame pacing：QPC fixed-step simulation 與 render/present 分離；以訊息等待或 frame-latency waitable object 避免無限 PeekMessage 空轉。waitable object 僅在正確設定 swap-chain flag 並取得 handle 後使用；不得將它與 game tick 時鐘混為一談。
+8. CPU/GPU ownership：immediate context 只由 renderer-owning thread 呼叫；不讓多個 worker 同時操作 immediate context。
+9. Build：Release 使用合理 GCC optimization（例如 -O2 或經比較的 -O3）；不把 -ffast-math 當預設，因其可能改變浮點語意，且此遊戲沒有需要放寬 IEEE 行為的熱點。
+
+### 10.3 有條件採用的優化
+
+| 技術 | 本方案決策 | 啟用條件／風險 |
 |---|---|---|
-| 蛇身儲存 | 固定 200 個 node + next/pre pointer | 945 格固定 ring buffer |
-| 自撞判定 | turn > 2 時 O(n) 且檢查目前 head | occupancy bitset O(1) |
-| berry | 隨機重抽且只避開 head | 從空格集合選取；滿盤可終止 |
-| 蛇節繪製 | GL_POINTS | 單一 cube mesh + instanced draw |
-| 動態 GPU 資料 | 無 | 固定容量 dynamic instance buffer |
-| 每 tick heap allocation | 無 | 無 |
-| renderer resource | WGL context | 初始化建立、shutdown Release 的 COM resource |
-| 更新頻率 | WM_TIMER 訊息 | QPC fixed-step simulation |
-| 畫面呈現 | SwapBuffers | DXGI Present |
+| 8-byte compact instance | 候選，不先取代 16-byte baseline | 量測 upload/CPU/GPU；VS 格點轉換不可成為新瓶頸 |
+| WRITE_NO_OVERWRITE append ring | 暫不採用 | 必須有多 batch append 的真實需求、查 capability、證明不覆寫 GPU in-flight range |
+| D3D11.1 dynamic constant-buffer NO_OVERWRITE | 暫不採用 | 只有多個 constant ranges 且 partial update/offsetting 確實減少 CPU cost 才評估 |
+| ConstantBufferOffsetting / SetConstantBuffers1 | 暫不採用 | 單一 scene cbuffer 不需要 256-byte range allocator |
+| Frame-latency waitable object | 可選 | 需要控制 queue depth/latency 時；測量 frame pacing，處理 handle 生命週期與 Present 結果 |
+| GPU timestamp queries | 僅 profiling build | 用於區分 GPU pass 成本；延遲數 frame 非阻塞回收，不得每 frame busy-wait |
+| Debug layer / InfoQueue | Debug build 優先 | 驗證 resource hazard、binding、lifetime；debug layer 會增加執行成本，不可用其數據代表 Release |
+| DiscardView / DiscardResource | 不採用 | 本程式每幀完整 clear 並重繪 back buffer；沒有可證明的 partial-content discard 收益 |
+| ClearView | 不採用 | 每幀清除整個小型 back buffer；rect clear 無實際需求 |
+| Deferred context / command list | 不採用 | 一個 renderer thread、一至兩個 draw；record/execute overhead 沒有合理攤提對象 |
 
-效能優化順序：
+### 10.4 明確排除的 D3D11.1／GPU 技術
 
-1. 先消除錯誤的 O(n) 自撞掃描，改為 O(1) occupancy query。
-2. 消除每節蛇身獨立 draw call，改用 instancing。
-3. 資源只建立一次；動態更新只 Map 固定容量 instance buffer。
-4. CPU 端維持整數格點，renderer 才轉 float。
-5. 最後才用 profiler 判斷是否需要更進一步優化。
+- Compute shader、groupshared、UAV、atomics、跨 dispatch synchronization：遊戲邏輯是小型 CPU 格點狀態機；搬到 GPU 會增加 readback/同步與除錯成本，沒有可平行化的大型 workload。
+- 64 UAV slots、UAV-only forced sample count、OutputMergerLogicOp、CopyWithOverlap：本程式沒有多 UAV pipeline、UAV-only rendering、logic-op blending 或 overlapping texture copy 的需求。
+- FP64、SAD4、msad4、min16 precision：shader 只做位置變換與簡單 diffuse lighting；float32 已足夠。FL11_1 不保證所有 optional instructions，且沒有數值工作負載可受益。
+- Texture gather/sampling、normal map、shadow map、geometry/tessellation shader：不使用 texture-based material；增加資源與 shader complexity 不會解決已知瓶頸。
+- GPU culling、indirect draw、多執行緒 renderer／deferred context：instance 數上限 945，CPU 端產生 instance list 已足夠；額外 setup 可能比直接 draw 更昂貴。
 
-這個棋盤最多 945 個蛇節，對單次 instanced draw 和固定陣列來說規模很小。不要為了幾百到九百多個格子引入複雜的 GPU culling、compute shader 或多執行緒。
+### 10.5 可重現的效能量測
+
+每次優化都要有 baseline 與候選版相同場景、相同解析度、相同同步設定、相同 adapter/driver 的比較。至少分開量測：
+
+- CPU game step：QPC 記錄平均、P95、最大值；測試短蛇與接近滿盤兩種狀態。
+- CPU render submission：instance generation、Map/copy/Unmap、state binding、draw submission 分開計時。
+- GPU pass：以 D3D11_QUERY_TIMESTAMP pair 包住 scene draw，並放在同一 D3D11_QUERY_TIMESTAMP_DISJOINT interval；用 Frequency 換算。Disjoint == TRUE 或 Frequency == 0 的樣本丟棄。
+- Query readback：用 query ring 延遲數個 frame 呼叫 GetData；S_FALSE 表示尚未 ready，保留 slot；禁止 busy-loop，也不要為取得 timing 每次呼叫 Flush。
+- Present/frame pacing：單獨記錄 CPU Present duration、frame interval、vsync 設定與視窗狀態。GPU scene duration 不等於整體 frame time/FPS。
+- 正確性：比較畫面、instance count、蛇節順序、berry 位置；優化不得改變 deterministic game-state trace。
+
+結果至少報告 median/P95、樣本數、warm-up、GPU/driver、解析度、vsync、build type。若差異落在量測雜訊內，保留較簡單的實作。不得只以理論頻寬、指令數或單次 FPS 宣稱提升。
 
 ## 11. 重寫分階段與驗收條件
 
@@ -755,8 +787,10 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 
 ### Phase 4 — Instanced 3D snake
 
-- 建立固定 cube vertex/index buffer。
+- 建立固定 cube vertex/index buffer 與固定 pipeline states。
 - 建立最大容量為 945 instances 的 dynamic instance buffer。蛇節數與 berry instance 的總和不會超過棋盤格數；滿盤時沒有 berry。
+- 先採 16-byte instance baseline；8-byte grid-coordinate layout 僅作量測候選。
+- 每幀只 Map WRITE_DISCARD 一次，寫入所有蛇節與 berry，再一次 Unmap。
 - 由 GameState 產生 snake + berry instance data。
 - 加入 depth test、法線、簡單 directional lighting、orthographic top-down camera。
 - snake 全節同色，berry 為紅色方塊。
@@ -767,6 +801,8 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 
 - 測試遊戲結束畫面、暫停／恢復、restart、滿盤勝利。
 - 測試 renderer resize、裝置建立失敗、shader 編譯失敗、Present error。
+- Debug build 啟用 D3D11 debug layer/InfoQueue（若系統安裝 Graphics Tools/SDK layer）；檢查 resource hazard、invalid binding 與 live object；Release build 不以 debug-layer timing 作效能結論。
+- 以 CPU QPC 與 GPU timestamp query 分離測量 game step、instance upload、draw、Present/frame pacing；確認 query readback 非阻塞。
 - Release build、DLL 依賴掃描、乾淨 Windows 測試。
 - 更新 README 的建置、執行與相依需求，移除 OpenGL 連結指示。
 
@@ -836,6 +872,13 @@ Renderer／Win32 integration 測試：
 11. MSYS2 — [Environments](https://www.msys2.org/docs/environments/)：UCRT64 的 compiler、架構、C runtime 與 PATH 說明。
 12. MSYS2 Packages — [mingw-w64-ucrt-x86_64-gcc](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-gcc)：UCRT64 GCC 套件。
 13. MSYS2 Packages — [mingw-w64-ucrt-x86_64-headers](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-headers)：UCRT64 Windows headers（包含 D3D11 headers）。
+14. Microsoft Learn — [D3D11_FEATURE_DATA_D3D11_OPTIONS](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_feature_data_d3d11_options)：D3D11.1 optional capability flags，包括 NO_OVERWRITE、constant-buffer offsetting、ClearView 等。
+15. Microsoft Learn — [D3D11_MAP enumeration](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_map)：WRITE_DISCARD／WRITE_NO_OVERWRITE 的語意與資源限制。
+16. Microsoft Learn — [How to: Use dynamic resources](https://learn.microsoft.com/en-us/windows/win32/direct3d11/how-to--use-dynamic-resources)：dynamic resource Map/Unmap 更新模式。
+17. Microsoft Learn — [ID3D11DeviceContext::DrawIndexedInstanced](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-drawindexedinstanced)：instanced draw API。
+18. Microsoft Learn — [DXGI flip model](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-flip-model) 與 [For best performance, use DXGI flip model](https://learn.microsoft.com/en-us/windows/desktop/direct3ddxgi/for-best-performance--use-dxgi-flip-model)：flip presentation 的條件與效益。
+19. Microsoft Learn — [Software Layers](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-devices-layers) 與 [Layer Interfaces](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d11-graphics-reference-d3d11-layer-interfaces)：Debug Layer、ID3D11InfoQueue 與驗證用途。
+20. Microsoft Learn — [D3D11_QUERY enumeration](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query)、[D3D11_QUERY_DATA_TIMESTAMP_DISJOINT](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_query_data_timestamp_disjoint)、[ID3D11DeviceContext::GetData](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata)：GPU timestamp 的頻率、disjoint 與非同步讀取規則。
 
 ---
 
@@ -847,6 +890,8 @@ Renderer／Win32 integration 測試：
 - **記憶體：** 從固定 200 節、指標鏈結，改成與棋盤容量一致的固定 ring buffer。
 - **遊戲規則：** berry 生成、尾端例外、成長及輸入轉向都有可測試的明確順序。
 - **繪圖：** 從點精靈改成 instanced 3D cube；俯瞰視角只改變呈現，不改變碰撞。
+- **低層級優化：** 固定資源、單次 WRITE_DISCARD instance upload、少量 draw、flip-model presentation；D3D11.1 optional feature 先查詢再決定，沒有 workload 的 GPU compute/UAV 路徑明確排除。
+- **效能證據：** CPU、GPU 與 Present 分開量測；沒有同條件 baseline 不宣稱優化成功。
 - **平台：** 把 Win32、Game Core、D3D11 Renderer 分離，所有 GPU/Win32 資源都集中清理。
 - **部署：** 以 UCRT64 編譯，但在完全沒有 MSYS2 的 Windows 10/11 x64 環境驗證 DLL 依賴。
 
