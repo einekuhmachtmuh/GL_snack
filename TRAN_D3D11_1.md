@@ -435,18 +435,62 @@ D3D11.1 文件已建議 HWND desktop app 使用 `CreateSwapChainForHwnd` 一類�
 
 `ResizeBuffers` 前必須釋放 back buffer 的直接與間接 reference；只釋放 RTV 而仍把 back buffer 綁在 context 上，仍可能 resize 失敗。每一步檢查 HRESULT。
 
-### 6.5 D3D11 resource 配置策略
+### 6.5 D3D11 resource 配置策略與 CPU→GPU 更新路徑
 
-| Resource | Usage | CPU access | 建議生命週期 |
-|---|---|---|---|
-| Cube vertex buffer | `D3D11_USAGE_IMMUTABLE` | 無 | Renderer 初始化建立一次 |
-| Cube index buffer | `D3D11_USAGE_IMMUTABLE` | 無 | Renderer 初始化建立一次 |
-| Instance vertex buffer | `D3D11_USAGE_DYNAMIC` | WRITE | 建立最大容量一次，每幀 Map/Unmap |
-| View/projection constant buffer | `D3D11_USAGE_DEFAULT` 或 DYNAMIC | 視更新方式 | 初始化建立，尺寸固定 |
-| Back buffer | Swap chain 管理 | 無 | resize 時重建 view |
-| Depth texture/DSV | `D3D11_USAGE_DEFAULT` | 無 | resize 時重建 |
+本遊戲每幀只有一個 cube mesh、一個最多 945 筆的 instance stream，以及少量 camera／lighting constants。優化目標是固定資源生命週期、減少每幀更新與避免 CPU/GPU 同步，而不是使用所有 D3D11.1 新功能。
 
-對動態 instance buffer 使用 `D3D11_MAP_WRITE_DISCARD`：Map、寫入本幀所有 instance、Unmap，再發出 draw call。buffer 必須有 `D3D11_USAGE_DYNAMIC` 和 `D3D11_CPU_ACCESS_WRITE`。不要每幀 Destroy/Create buffer，也不要使用 staging resource 做這種單純的每幀 CPU 寫入。
+| Resource | Usage / CPU access | 建立與更新政策 |
+|---|---|---|
+| Cube vertex/index buffer | IMMUTABLE / 無 | 初始化建立一次；每幀不更新 |
+| Board/grid geometry | IMMUTABLE / 無 | 靜態幾何一次提交；不逐格建立 resource |
+| Instance buffer | DYNAMIC / CPU_ACCESS_WRITE | 固定容量 945；每幀至多 Map 一次、WRITE_DISCARD、寫完整 instance stream、Unmap 一次 |
+| Camera/scene constant buffer | DEFAULT 或 DYNAMIC | 只在 camera、resize 或場景常數變動時更新；以量測比較 UpdateSubresource 與 WRITE_DISCARD |
+| Back buffer | Swap chain 管理 | resize 時重建 view |
+| Depth texture/DSV | DEFAULT / 無 | resize 時重建；不作 CPU readback |
+
+Instance stream 的主要路徑：
+
+1. 從 GameState ring buffer 順序輸出蛇節，再附加 berry（若存在）。
+2. instance count = snake.length + (has_berry ? 1 : 0)，必須 <= BOARD_CELLS。
+3. 驗證 count 後 Map dynamic instance buffer，以 D3D11_MAP_WRITE_DISCARD 一次寫入所有有效 instances，Unmap 後才提交 draw。
+4. Map 期間不呼叫 Draw、Present、GetData 或其他 GPU command。
+5. Map 失敗或 count 越界時，不得使用未初始化或上一幀的部分資料繼續繪製。
+
+WRITE_DISCARD 使舊內容可視為 undefined；runtime/driver 可以透過 resource renaming 避免覆寫 GPU 尚在使用的舊資料，但應用程式不可依賴特定 renaming 實作，也不可宣稱每次 Map 都零等待。對本遊戲，一次 discard 寫完所有 instances 比自行管理多段 append ring 更容易驗證，亦避免不必要的 query/fence 回收邏輯。
+
+D3D11.1 NO_OVERWRITE 的使用邊界：
+
+- D3D11_MAP_WRITE_NO_OVERWRITE 的契約是應用程式不得覆寫 GPU 仍可能讀取的區域；它不是更快的 WRITE_DISCARD。
+- D3D11.1 對 dynamic constant buffer 與 dynamic-buffer SRV 的 NO_OVERWRITE 支援須查 D3D11_FEATURE_DATA_D3D11_OPTIONS 相應欄位；這不代表所有 resource type 或 bind flag 都能使用。
+- 本遊戲每幀只有一個連續 instance batch，沒有多個 producer 逐段 append 的需求；第一版不使用 NO_OVERWRITE，也不建立 query ring 追蹤 instance buffer 子區段。
+- 只有未來出現多個不相鄰 batch，且 profiler 顯示 WRITE_DISCARD/Map 成為可重現瓶頸時，才設計 append allocator；屆時必須證明 NO_OVERWRITE 寫入範圍與 GPU in-flight 範圍不重疊，並先查 capability。
+- D3D11_COPY_DISCARD／D3D11_COPY_NO_OVERWRITE 是 CopySubresourceRegion1／UpdateSubresource1 的 copy/update flags，不能與 D3D11_MAP enum 混用。本遊戲沒有理由以 copy path 取代直接 Map instance buffer。
+
+Constant buffer：
+
+- 先使用一個固定大小、16-byte 對齊的 scene constant buffer；C 結構用 sizeof、offsetof、_Static_assert 驗證欄位與總長度。
+- 每幀只更新真正改變的 camera/view-projection 常數；棋盤尺寸、cube 尺寸、固定光照參數可留在不變欄位。
+- D3D11.1 ConstantBufferOffsetting／*SetConstantBuffers1 的 offset/range 以 16-byte constants 為單位且有對齊限制。單一小型 cbuffer 不需要 constant-buffer suballocation，因此不採用此功能。
+- 不把 cbuffer packing 規則套用到 instance vertex buffer；兩者是不同 ABI。
+
+### 6.6 Pipeline state 與 draw submission
+
+- 初始化時建立並重用 InputLayout、RasterizerState、DepthStencilState、BlendState（若需要）、VS、PS、VB、IB、instance buffer、RTV/DSV。
+- 靜態 cube mesh 使用一份 VB/IB；每幀只更新 instance data，綁定 per-vertex slot 0 與 per-instance slot 1。
+- 蛇身與 berry 都是 opaque geometry，第一版不啟用 alpha blending；用 kind/color 在 shader 選擇蛇色或 berry 紅色。
+- 啟用 depth test/write；背面剔除依 cube winding 與 camera handedness 驗證。
+- 不在每個 instance 之間改變 pipeline state，不逐節呼叫 Draw；以一次 DrawIndexedInstanced 提交所有 cube。
+- 不要每幀 ClearState()；它會清除 immediate-context pipeline state，只在明確 teardown/resize 或診斷需要時使用。
+- 不建立 deferred context／command list。此 renderer 只有一個小 draw batch，record/execute overhead 和複雜生命週期沒有可證明的收益。
+- 不使用 geometry shader、tessellation、compute shader、UAV 或 multi-pass/deferred renderer；它們不解決此 workload 的已知瓶頸。
+
+### 6.7 D3D11.1 capability record
+
+取得 ID3D11Device1／ID3D11DeviceContext1 後，才使用對應 11.1 interface method。以 CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, ...) 查詢並記錄本方案關心的 capability；不要只根據 Feature Level 推定所有 optional shader instructions 或硬體路徑。
+
+至少記錄實際 Feature Level、driver type、adapter description、是否取得 D3D11.1 interfaces，以及 MapNoOverwriteOnDynamicConstantBuffer、MapNoOverwriteOnDynamicBufferSRV、ClearView、DiscardAPIsSeenByDriver、ConstantBufferOffsetting、ConstantBufferPartialUpdate 等 options（若 runtime 結構可查）。SAD4／ExtendedDoubles 僅記錄，不作為 renderer 必要條件。
+
+這份 capability record 是診斷資訊，不是功能支援度排名。沒有被程式使用的功能，不應因支援旗標為 TRUE 而增加程式路徑。
 
 ## 7. 3D 場景與蛇身呈現
 
