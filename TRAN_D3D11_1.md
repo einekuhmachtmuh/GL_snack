@@ -1,8 +1,9 @@
 # GL_snack → Direct3D 11.1 移植與重寫方案
 
 > 狀態：設計方案，尚未實作遊戲重寫、編譯或實機測試。  
-> 檢視基準：`main`，HEAD `fda9d15e035b3613c250905b5fa90d941fe30e2f`。  
-> 本次檢視到的根目錄檔案：`README.md`、`snake.c`。  
+> 檢視基準：`main`，本次優化前 HEAD `c6e70f7359f93b9ad684f1b27694d4d15aa4329c`。  
+> 原始專案根目錄檔案：`README.md`、`snake.c`、`TRAN_D3D11_1.md`。  
+> 額外參考：`einekuhmachtmuh/silk` 的 `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`，blob `7b922010f1f23183116b6767f65bd9d22f796e9c`。只採用與本遊戲 workload 相符的 API／量測原則，不移植該專案的 solver、hosiery 或其他專屬設計。  
 > 目標：以 MSYS2 UCRT64 / MinGW-w64 GCC 編譯 Windows x64 程式；以 D3D11 Feature Level 11_1 為首要目標；以固定格點模擬 2D 貪吃蛇，但以具厚度的 3D 蛇節呈現，使用俯瞰視角，berry 繼續使用立方體。
 
 ---
@@ -19,7 +20,7 @@
 6. **以 11_1 為預設要求，將 11_0 降級視為明確的相容模式。** 不能把「建立 device 成功」誤當成「已取得 Feature Level 11_1」；必須檢查回傳的 feature level。
 7. **部署目標先定為 Windows 10/11 x64。** 「可獨立於 MSYS2 執行」的定義是執行時不依賴 MSYS2 安裝目錄或 MSYS2 DLL，不代表可脫離 Windows 自身的 UCRT、D3D11、DXGI 等系統元件。
 
-本方案優先追求正確性、可驗證性、低配置數與可維護性；不以縮短程式碼或使用複雜幾何演算法作為優化目標。
+本方案優先追求正確性、可驗證性、低配置數與可維護性；不以縮短程式碼或使用複雜幾何演算法作為優化目標。低層級優化採 workload-driven 原則：固定資源、批次提交、單次動態上傳、flip-model presentation 與可重現量測；不因 Feature Level 11_1 支援某功能就強行使用。
 
 ## 2. 原始程式檢查結果
 
@@ -408,6 +409,7 @@ D3D11.1 的完整功能以 Windows 8 起為主；Windows 7 Platform Update 提�
 - 使用雙 buffer（至少兩個），`DXGI_FORMAT_R8G8B8A8_UNORM`，sample count 1。
 - 使用 flip model；Windows 10/11 可選 `DXGI_SWAP_EFFECT_FLIP_DISCARD`。若把支援範圍擴到 Windows 8，應依平台改用受支援的 flip effect，而非假定所有系統都有 FLIP_DISCARD。
 - 每幀 render 完成後呼叫 `Present(1, 0)` 作為初始 vsync 設定；若未來需要獨立調校再處理 tearing / sync interval。
+- Flip-model Present 後，依 DXGI flip-model 規則重新綁定 back buffer RTV，再開始下一次 render；不要假設 Present 後 back buffer 仍保持原本的 OM binding。
 
 D3D11.1 文件已建議 HWND desktop app 使用 `CreateSwapChainForHwnd` 一類的新 API，而不是沿用舊 `IDXGIFactory::CreateSwapChain`。
 
@@ -557,8 +559,8 @@ Board plane/grid geometry 是靜態資料，獨立一個 draw 或與 cube draw �
 
 先採用最簡化的 VS/PS：
 
-- VS：將 cube vertex 乘上 instance scale 並平移到 instance center；再乘 view-projection matrix；將法線轉到需要的座標系。
-- PS：以 instance color 作為材質顏色，乘上一個 ambient + directional diffuse lighting。
+- VS：將 cube vertex 乘上由 instance kind 決定的固定 scale，再平移到 instance center；再乘 view-projection matrix；將法線轉到需要的座標系。若採 8-byte compact layout，VS 先將 uint 格點座標轉成 world center。
+- PS：以 instance kind 選擇固定的 snake／berry 顏色，乘上一個 ambient + directional diffuse lighting。
 - 不需要 texture、normal map、shadow map、geometry shader、tessellation 或 deferred rendering。
 - 啟用 depth test；初期不必啟用 blending。
 - Snake 全部 instance 使用同一色，避免 shader 按 head/body 分別著色。
@@ -779,6 +781,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 
 - 建立 device 並記錄實際 Feature Level。
 - 實作 11_1 預設要求與明確 11_0 相容模式。
+- Debug build 嘗試啟用 D3D11_CREATE_DEVICE_DEBUG；若目標機缺少 Graphics Tools/SDK debug layer，應明確記錄並以非 debug device 繼續一般功能測試，不得把缺少 debug layer 誤判成硬體 FL 不支援。
 - 建立 swap chain、RTV、depth buffer、viewport。
 - 先畫單一彩色三角形／cube；測試 resize 和 Present。
 - 加入 shader compilation error log。
