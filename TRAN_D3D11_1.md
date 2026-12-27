@@ -522,26 +522,36 @@ Constant buffer：
 
 ### 7.3 Mesh 與 instance data
 
-Cube mesh 建議每個面各自有法線，使用 24 個 vertex、36 個 index，避免共享頂點造成面法線平均後的錯誤平滑效果。
+Cube mesh 每個面使用獨立法線，24 vertices、36 indices；VB/IB 建立一次並保持 IMMUTABLE。一次 DrawIndexedInstanced(36, instanceCount, 0, 0, 0) 提交所有 cube。
 
-每一個 instance 至少需要：
+簡單、容易驗證的 baseline instance layout：
 
-```c
-typedef struct CubeInstance {
-    float center[3];
-    float scale[3];
-    float color[4];
-} CubeInstance;
-```
+    typedef struct CubeInstance {
+        float center[3];
+        uint32_t kind; /* SNAKE 或 BERRY */
+    } CubeInstance;
 
-一幀 instance 數量為 `snake.length + (has_berry ? 1 : 0)`。CPU 從 ring buffer 順序讀取蛇節位置並寫入 instance buffer；蛇頭和身體都使用同一個 `SNAKE_COLOR`。最後一個 instance 可用 `BERRY_COLOR`、較小 scale 表示 berry。
+這是 16-byte stride。蛇節與 berry 的中心由 CPU 轉換成世界座標；shader 依 kind 選擇固定尺寸與顏色。這個 layout 不需要每筆重複傳送 scale[3] 和 color[4]，因為蛇節統一尺寸／顏色，berry 也只有一種尺寸／顏色。
 
-Input layout：
+可量測的 compact layout 候選：
 
-- Slot 0：cube 的 per-vertex position / normal。
-- Slot 1：instance center / scale / color，分類為 `D3D11_INPUT_PER_INSTANCE_DATA`，step rate 1。
+    typedef struct CubeCellInstance {
+        uint16_t x;
+        uint16_t z;
+        uint32_t kind;
+    } CubeCellInstance;
 
-一次 `DrawIndexedInstanced(36, instanceCount, 0, 0, 0)` 畫出所有 cube。棋盤底面和格線可另外使用一個靜態 plane/line buffer；不要把每格都變成獨立 D3D object。
+此 layout 為 8 bytes；InputLayout 使用 DXGI_FORMAT_R16G16_UINT 與 DXGI_FORMAT_R32_UINT，VS 將整數格點轉成 XZ world position。它可把 instance upload bytes 減半，但會把格點轉換工作移到 VS。由於每幀最多 945 instances，兩種 layout 的絕對成本都很低；先以 16-byte baseline 保持程式簡單，再用 CPU frame time、Map 時間、GPU timestamp 與 frame capture 比較。不可僅憑資料較小就宣稱整體更快。
+
+兩種 layout 均須：
+- 以 _Static_assert(sizeof(...)) 及 offsetof 固定 C ABI。
+- instanceCount 不可超過 BOARD_CELLS；berry 與蛇節合計最多 945。
+- instance buffer capacity 依 byte stride 計算，建立時做乘法溢位檢查。
+- kind 必須是明確 enum；不可用浮點顏色值作未定義的 tag。
+- InputLayout semantic、format、slot、offset、classification、step rate 必須與 HLSL input signature 一致。
+- 只在 CPU 將 GameState 映射到 GPU instance array；renderer 不可修改 GameState。
+
+Board plane/grid geometry 是靜態資料，獨立一個 draw 或與 cube draw 分開皆可；先用一個靜態 board draw 加一個 instanced cube draw，不要把 945 格棋盤線條做成每格獨立物件。
 
 ### 7.4 Shader 與光照
 
