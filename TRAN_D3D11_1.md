@@ -1,6 +1,7 @@
-# GL_snack：以 2-bit board map 與 turn-run chain 為核心的 D3D11.1 重寫規格
+# GL_snack：純 C11／D3D11.1 重寫規格（2-bit board map + turn-run chain）
 
-> 文件狀態：供實作者逐階段手寫的設計規格，不是已完成的程式碼。本文不代寫 `.c/.h`、HLSL 或 Makefile。
+> 文件狀態：供實作者逐階段手寫的設計規格，不是已完成的程式碼。
+> 語言邊界：所有 `.c` translation units 均以 ISO C11 編譯；不使用 C++、STL、WRL、`ComPtr` 或 C++ member-call 語法。`.hlsl` 是獨立的 HLSL source，由 D3D shader compiler 編譯，不屬於 C translation unit。本文不代寫 `.c/.h`、HLSL 或 Makefile。
 > 本次重寫基準：`main`，原文件 blob `ba56dff6ab99307df1166abc843fa1a769b7df41`；只修改本文件，不修改 `snake.c` 或其他程式檔。
 > 遊戲範圍：保留原本貪吃蛇規則與外觀方向，改用 35 × 27 格點、3D cube 蛇身與 cube berry、俯瞰相機；不增加新玩法、物理模擬、ECS 或通用引擎架構。
 > 建置目標：Windows 10/11 x64、MSYS2 UCRT64、MinGW-w64 GCC；D3D Feature Level 11_1 為預設要求，11_0 只作明確相容模式。
@@ -109,7 +110,7 @@ typedef enum CellState {
 - `10`：BERRY。
 - `11`：保留值；有效遊戲狀態不得出現。
 
-`BOARD_CELLS=945)，總位元數為 1,890 bits，實際 byte storage 為 ceil(1890/8)=237 bytes。最後一個 byte 只有最低 2 bits 對應有效 cell 944；其餘 6 bits 必須保持 0。
+`BOARD_CELLS=945`，總位元數為 1,890 bits，實際 byte storage 為 ceil(1890/8)=237 bytes。最後一個 byte 只有最低 2 bits 對應有效 cell 944；其餘 6 bits 必須保持 0。
 
 ### 3.2 Byte layout 與索引
 
@@ -199,7 +200,9 @@ typedef enum Direction {
     DIR_LEFT = 3
 } Direction;
 
-Grid direction mapping is fixed: UP decrements z; RIGHT increments x; DOWN increments z; LEFT decrements x. Bounds are checked before arithmetic so uint8_t coordinates never wrap.
+/* Direction mapping: UP decrements z; RIGHT increments x;
+   DOWN increments z; LEFT decrements x.
+   Check bounds before arithmetic; uint8_t coordinates must not wrap. */
 
 enum {
     SNAKE_RUN_CAPACITY = BOARD_CELLS - 1, /* 944 */
@@ -256,7 +259,6 @@ typedef struct GameState {
     uint8_t has_pending_direction;
     uint8_t has_berry;
     GameStatus status;
-    uint32_t score;
     uint32_t tick_interval_ms; /* original speed progression; initial 102 ms */
     uint32_t rng_state;
     uint64_t render_revision;
@@ -267,7 +269,7 @@ typedef struct GameState {
 
 `GameState` 是純 C 核心資料；`game.h` 不 include Windows、D3D11、DXGI 或 OpenGL headers。enum 的 C storage size 不屬於 GPU ABI；renderer 只將轉換後的 `uint32_t kind` 上傳。
 
-初始狀態固定為 head=(17,13)、body=(17,14)、tail=(17,15)，方向 DIR_UP；tail→head 的 run chain 初始只有一段 DIR_UP、steps=2。Board map 設定這三格為 CELL_SNAKE，再由 game_spawn_berry 選一個 EMPTY cell。score=0、tick_interval_ms=102、status=GAME_RUNNING、has_pending_direction=0。這個初始配置讓蛇位於 35×27 棋盤中央附近，且與原始三節直線蛇一致。
+初始狀態固定為 head=(17,13)、body=(17,14)、tail=(17,15)，方向 DIR_UP；tail→head 的 run chain 初始只有一段 DIR_UP、steps=2。Board map 設定這三格為 CELL_SNAKE，再由 game_spawn_berry 選一個 EMPTY cell。tick_interval_ms=102、status=GAME_RUNNING、has_pending_direction=0。這個初始配置讓蛇位於 35×27 棋盤中央附近，且與原始三節直線蛇一致。
 
 ### 4.4 Circular run chain 的索引
 
@@ -428,7 +430,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 9. 若不是成長，先清除舊 tail cell 的 board state。若舊 length>1，執行 `game_run_remove_tail_edge`；若舊 length==1，將 tail 暫時視為新位置。
 10. 將 next_cell 設為 CELL_SNAKE。
 11. 若 old_length==1 且不成長，設定 tail_cell=head_cell=next_cell、run_count=0、length=1。否則 append head edge 並設定 head_cell=next_cell；成長時 length++，普通移動時 length 不變。
-12. 若成長，score++；若新 length<41 且 tick_interval_ms>28，將 tick_interval_ms 減 2（原版從 102 ms 起，每次成長逐步加速，到 length=40 時為 28 ms，之後維持 28 ms）。再於 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
+12. 若成長，且新 length<41 且 tick_interval_ms>28，將 tick_interval_ms 減 2（原版從 102 ms 起，每次成長逐步加速，到 length=40 時為 28 ms，之後維持 28 ms）。再於 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
 13. 本 tick 的蛇身／berry 視覺資料變更完成後，只呼叫一次 game_mark_render_changed。
 14. Debug/Test 呼叫 game_validate_invariants；Release 不要求每 tick 全盤掃描。
 
@@ -483,10 +485,10 @@ typedef struct App {
     UINT pending_width;
     UINT pending_height;
     int exit_code;
-    bool running;
+    bool close_requested;
     bool minimized;
     bool resize_pending;
-    bool renderer_initialized;
+    bool redraw_pending;
 } App;
 ```
 
@@ -494,15 +496,17 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 
 ### 6.2 Message loop 與 timing
 
-使用 QueryPerformanceCounter/QueryPerformanceFrequency 作固定步長 accumulator；每次 loop 以目前 `game.tick_interval_ms` 換算 simulation interval，berry growth 更新該欄位後立即影響後續 tick schedule：
+使用 QueryPerformanceCounter/QueryPerformanceFrequency 作固定步長 accumulator；每次 loop 依目前 `game.tick_interval_ms` 計算 simulation interval，berry growth 更新該欄位後立即影響後續 tick schedule：
 
-- tick duration 以 QPC ticks 表示，避免每次轉成浮點秒累積誤差。
-- 每次 message loop 計算 elapsed ticks，加到 accumulator。
-- accumulator >= tick interval 時呼叫 game_step，扣除一個 interval。
-- 設定每次 loop 最大 catch-up tick 數，避免視窗被拖曳或 debugger 暫停後無限追趕。
-- render rate 與 simulation tick 分離；每個有效畫面可 render 最新狀態。
+- 啟動時驗證 QPC frequency 大於 0；將 `LARGE_INTEGER.QuadPart` 先轉成 `uint64_t`，再做無號整數運算。
+- `interval_qpc = (frequency / 1000) * tick_interval_ms + ((frequency % 1000) * tick_interval_ms) / 1000`；不以 `frequency * ms` 直接相乘，避免不必要的中間乘積溢位。每次 loop 重新依目前 tick interval 計算。
+- 每次 message loop 讀取 QPC，計算 elapsed ticks 並加入 accumulator；累加前須防止 `uint64_t` overflow。
+- accumulator >= interval_qpc 時呼叫 `game_step` 並扣除該次 interval；每次執行後重新讀取 `game.tick_interval_ms`，不可沿用成長前的 interval。
+- 設 `MAX_CATCH_UP_TICKS = 4`。單次 loop 達上限後若仍有完整 tick backlog，將 accumulator clamp 至 `interval_qpc - 1`，明確丟棄過期模擬時間，避免視窗拖曳／debugger 暫停後無限追趕；此策略會使遊戲時間在嚴重停頓時變慢，不補發大量移動。
+- 每次成功 `game_step` 後，若 `render_revision` 改變，設定 `redraw_pending=true`。只在可見且 redraw pending 時 render；WM_PAINT、成功 resize、restore、restart 也會要求 redraw。遊戲沒有動畫，因此不為靜止畫面重複 Present。
 - 不以 WM_TIMER 的到達時間作精確 simulation clock。
-- 使用 MsgWaitForMultipleObjectsEx 或等效 message-aware wait，避免忙等。
+- 使用 `MsgWaitForMultipleObjectsEx`，timeout 設為距離下一個 simulation tick 的剩餘時間；暫停時等待 message，不可 busy-wait。
+- 暫停及恢復時都重設 `qpc_previous`，並清零 accumulator，避免暫停時間變成 catch-up ticks。
 - 最小化時不 render、不 Map、不 Present；restore 後排程 redraw。
 
 ### 6.3 Window messages
@@ -511,11 +515,13 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 |---|---|
 | WM_NCCREATE | 綁定 App pointer |
 | WM_SIZE | 記錄 pending width/height；不在 callback 內重建 DXGI resources |
-| WM_KEYDOWN | 將方向鍵交給 game_queue_direction；Space pause；R 在 GAME_OVER/GAME_WON 時 reset |
-| WM_PAINT | BeginPaint/EndPaint；標記 redraw；由主 loop 呼叫 renderer_render |
-| WM_CLOSE | 設定 close_requested，進入統一 shutdown |
+| WM_KEYDOWN | 方向鍵交給 game_queue_direction；Space 在非終局狀態切換 GAME_RUNNING/GAME_PAUSED；R 在 GAME_OVER/GAME_WON 時 reset |
+| WM_PAINT | BeginPaint/EndPaint；設定 `redraw_pending`；由主 loop 呼叫 renderer_render |
+| WM_CLOSE | 設定 `close_requested=true` 並回傳 0；由主 loop 結束後統一 shutdown |
 | WM_DESTROY | PostQuitMessage |
 | WM_NCDESTROY | 清除 GWLP_USERDATA |
+
+Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat，避免按住 Space 反覆切換狀態。切換為 GAME_PAUSED/GAME_RUNNING 時同步清零 accumulator 並重設 qpc_previous。R 成功 reset 後設定 `redraw_pending=true`。WM_SIZE 只保存 client width/height 與 resize flag；非零尺寸的 resize 由主 loop 執行。
 
 不得在 WndProc 內呼叫 game_step、Map、Draw、Present 或 ResizeBuffers。
 
@@ -523,11 +529,13 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 
 | 函式 | 介面 | 契約 |
 |---|---|---|
-| app_init | bool(App*, HINSTANCE, int show_cmd) | RegisterClassExW、CreateWindowExW、game_init、renderer_init；任一步驟失敗都走 app_shutdown |
-| app_run | int(App*) | message-aware QPC loop；執行固定 simulation ticks、處理 pending resize、呼叫 renderer_render |
-| app_shutdown | void(App*) | idempotent；停止 loop、renderer_shutdown、DestroyWindow、UnregisterClassW |
+| app_init | bool(App*, HINSTANCE, int show_cmd) | 要求 App 初始為全零狀態；RegisterClassExW、CreateWindowExW（以 lpParam 傳入 App）、取得 client rect、初始化 QPC/seed、game_init、renderer_init、ShowWindow；任一步驟失敗都走 app_shutdown |
+| app_run | int(App*) | message-aware QPC loop；執行固定 simulation ticks、處理 pending resize、只在 redraw_pending 時呼叫 renderer_render；處理 WM_QUIT/close_requested |
+| app_shutdown | void(App*) | idempotent；停止 loop、無條件呼叫可安全處理全零物件的 renderer_shutdown、DestroyWindow、UnregisterClassW |
 | window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
-| wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 建立 App、呼叫 app_init/app_run/app_shutdown，回傳 exit code |
+| wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 先宣告 `App app = {0};`，呼叫 app_init/app_run/app_shutdown，回傳 exit code |
+
+Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 對 NULL pointer 執行 no-op Release，且可重複呼叫。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
 
 ---
 
@@ -544,17 +552,17 @@ Feature Level 與 COM interface version 不同：
 
 ### 7.2 Device creation
 
-首選 hardware device。Feature Level candidate list 先包含 11_1、11_0；若 D3D11CreateDevice 回傳 E_INVALIDARG，按 Microsoft 文件相容性情況以只含 11_0 的清單重試。不得把任意 HRESULT error 都當成 E_INVALIDARG fallback。
+首選 hardware device。傳入固定 candidate list `{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0}`，並檢查 `D3D11CreateDevice` 成功回傳的實際 feature level。成功回傳 11_0 時，只有明確啟用 compatibility mode 才接受；strict mode 必須釋放已建立資源並回報不支援。目標 OS 是 Windows 10/11，因此 `E_INVALIDARG` 不可被當成一般「硬體不支援 11_1」訊號，也不應無條件重試 11_0；Microsoft 文件指出此錯誤與 11.1 runtime 不存在等參數／runtime 條件有關。若日後擴大支援舊 runtime，須另設明確 OS/runtime 相容路徑，不得混入目前 Windows 10/11 路徑。
 
-預設模式要求實際取得 11_1；只有明確啟用 compatibility mode 才接受 11_0。WARP 只能作 software diagnostic，不得記錄為硬體 11_1。
+成功建立後以 `QueryInterface` 取得 `ID3D11Device1` 與 `ID3D11DeviceContext1`；本專案的 Windows 10/11 基準要求兩者均可取得。Feature Level 11_0 compatibility mode 只放寬硬體 feature level，不代表略過 D3D11.1 interface check。WARP 只能作 software diagnostic，不得記錄為硬體 11_1。
 
 ### 7.3 Swap chain 與 size resources
 
 目標 Windows 10/11：
 
 - IDXGIFactory2::CreateSwapChainForHwnd。
-- 兩個 buffers、DXGI_FORMAT_R8G8B8A8_UNORM、sample count 1。
-- DXGI_SWAP_EFFECT_FLIP_DISCARD。
+- 先由 `ID3D11Device` QueryInterface 取得 `IDXGIDevice`，再 `GetAdapter`，最後由 `IDXGIAdapter::GetParent` 取得與該 device 相同 adapter 關聯的 `IDXGIFactory2`；factory、adapter、dxgi device 都是函式內暫存 COM pointer，所有成功／失敗路徑都須 Release。不要把未驗證的全域 factory 假定為與 device 使用同一 adapter。
+- `DXGI_SWAP_CHAIN_DESC1` 明確設定 client width/height、`BufferCount=2`、`Format=DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT`、`SampleDesc.Count=1`、`SampleDesc.Quality=0`、`Scaling=DXGI_SCALING_STRETCH`、`SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD`、`AlphaMode=DXGI_ALPHA_MODE_UNSPECIFIED`、`Flags=0`。
 - 初始 Present(1,0)。
 - Flip-model Present 後下一 frame 重新綁定 back-buffer RTV；不可假定 OM binding 保留。
 - WM_SIZE 的實際 ResizeBuffers 延後到主 loop。
@@ -582,9 +590,9 @@ Resize 順序：
 | Back buffer | Swap chain-owned | resize 時重建 RTV |
 | Depth texture/DSV | DEFAULT | resize 時重建 |
 
-Instance VB 只在 render_revision 改變或 upload-valid=false 時 Map 一次、WRITE_DISCARD、copy 完整有效 instance list、Unmap 一次。版本相同時不 Map/Unmap，但仍正常 draw 和 Present。
+Instance VB 只在 render_revision 改變或 upload-valid=false 時 Map 一次、WRITE_DISCARD、copy 完整有效 instance list、Unmap 一次。版本相同時不 Map/Unmap；只有 redraw pending 才進入 render，且每次實際 render 都重新 draw，不能因 revision 相同而略過 back buffer 重繪。
 
-Map 期間不呼叫 Draw、Present、GetData 或其他 immediate-context command。Map/Unmap 成功後才更新 uploaded revision。Map 失敗不得拿舊 instance data 假裝代表新 GameState。
+Map 期間不呼叫 Draw、Present、GetData 或其他 immediate-context command。Map 失敗不得呼叫 Unmap，也不得拿舊 instance data 假裝代表新 GameState；保留舊 uploaded revision、回傳原始 HRESULT，由 host 決定重試或進入 device-lost 處理。只有 Map、copy、Unmap 全部成功後才更新 uploaded revision。所有 immediate-context calls 僅由 renderer-owning main thread 執行。
 
 不使用 WRITE_NO_OVERWRITE append ring：本 workload 每次只有一個連續 instance batch，沒有多 producer append。D3D11.1 對 dynamic constant buffer／dynamic-buffer SRV 的 NO_OVERWRITE 擴展只有在查詢相應 capability 且真正需要時才使用；本專案沒有這個需求。也不使用 CopySubresourceRegion1 的 COPY_DISCARD/NO_OVERWRITE flags 取代 Map enum。
 
@@ -761,7 +769,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
 
-C source 使用一致的 COM 呼叫方式。若採 COBJMACROS，必須在 include Windows/D3D headers 前 define，並使用對應宏；不得把 C++ 的 `context->Map(...)` 寫法直接放入 C source。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
+純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)`、`ComPtr` 或 `IID_PPV_ARGS` 等 C++ 專用寫法；普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
 ---
 
@@ -969,7 +977,7 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 
 在 test_game.c 中另寫一個只供測試使用的簡單 reference model：使用完整 Cell ring buffer，不做 run compression。對相同固定 seed、方向序列逐 tick 執行 reference model 與正式 run-chain model，逐次比較：
 
-- status、score、length、head/tail；
+- status、length、head/tail；
 - 展開後的完整 tail→head cell sequence；
 - 每個 board cell 的 state；
 - berry coordinate/has_berry；
