@@ -680,7 +680,7 @@ Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 i
 7. Cube pass：IASetInputLayout、IASetVertexBuffers(slot0/slot1)、IASetIndexBuffer(R16_UINT)、IASetPrimitiveTopology(TRIANGLELIST)、VSSetShader、PSSetShader、VS/PSSetConstantBuffers、RSSetState、OMSetDepthStencilState。
 8. DrawIndexedInstanced(36, instance_count, 0, 0, 0)。
 9. Present(1,0)。
-10. 若 renderer_render 成功（包括 Present 成功），host 才清除 `redraw_pending`；Map／draw／Present 任一步驟失敗都保留 redraw_pending 並回傳原始 HRESULT。若 Present 回傳 DXGI_ERROR_DEVICE_REMOVED/RESET，記錄原始 HRESULT，呼叫 GetDeviceRemovedReason；進入明確 device-lost shutdown/recreate path。
+10. 若 renderer_render 成功（包括 Present 成功），host 才清除 `redraw_pending`。Map、資源建立／resize、Present 等回傳 HRESULT 的操作失敗時，保留 `redraw_pending` 並回傳原始 HRESULT；D3D11 Draw、Clear 與 pipeline-state 設定 methods 回傳 `void`，不可對它們檢查 HRESULT。若 Present 回傳 DXGI_ERROR_DEVICE_REMOVED/RESET，記錄原始 HRESULT，呼叫 GetDeviceRemovedReason；進入明確 device-lost shutdown/recreate path。
 
 每個有效 frame 固定兩個 draw calls：Board 一次、cube instanced draw 一次。revision gate 只跳過 CPU instance expansion 和 GPU instance upload，不跳過 draw；flip-discard back buffer 不保證跨 Present 保留內容。
 
