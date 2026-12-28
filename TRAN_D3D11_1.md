@@ -631,7 +631,7 @@ Device 與 DXGI 建立：
 5. `ID3D11Device::CreateTexture2D` 建立 depth texture；`ID3D11Device::CreateDepthStencilView` 建立 DSV；swap chain `GetBuffer(0)` 後用 `ID3D11Device::CreateRenderTargetView` 建立 RTV。
 6. Scene CB 先由 `UpdateSubresource` 寫入 camera/light/color constants；只有 camera、projection 或視覺參數改變時才更新，不逐 instance 更新 constant buffer。
 
-每一個有效 render frame 的唯一順序：
+每一個有效 render frame 的唯一順序（不論 instance revision 是否改變，Board 和 cube draw/Present 都照常執行）：
 
 `renderer_render` 必須保留 `instance_count` 與已上傳 revision。GameState revision 相同且 upload-valid 時，保留 GPU buffer 原有內容；revision 不同或 invalid 時先重建 CPU staging data，完成 Map/Unmap 後才更新 uploaded revision。`renderer_resize` 不改變 instance list，故不使 revision invalid；device/resource recreation 則必須 invalid。
 
@@ -981,7 +981,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 - i5-4200U 的 HD 4400 是 Haswell 世代整合式 GPU；CPU 與 GPU 使用平台 system memory subsystem。Intel 的 25.6 GB/s 是此 SKU 在支援記憶體組態下列出的最大記憶體頻寬，不是本程式可獨占的 GPU 頻寬，也不是實際 Map 或 draw bandwidth。
 - Intel 規格列出的 Graphics Max Dynamic Frequency 是上限，不表示遊戲 render 時 GPU 恆定運作於 1.00 GHz；實際頻率受電源、溫度、平台與 driver policy 影響。
 - D3D11 dynamic buffer 的 Map pointer 是 API/driver 提供的 CPU mapping；不能宣稱它必然是無複製的 GPU-visible physical memory。WRITE_DISCARD 允許 runtime/driver 以 resource renaming 或其他實作方式避免覆寫 GPU 尚在讀取的舊資料，實作者只依賴 API contract。
-- 945 個 cube instances 的資料上限為 15,120 bytes/frame；cube geometry 576 bytes、indices 72 bytes；board VB 80 bytes。這是極小的 geometry/upload workload。除非解析度極高或顯示同步設定特殊，先驗上不應把 ALU、texture bandwidth、EU occupancy、groupshared 或 shader register pressure 當成主要瓶頸。
+- 945 個 cube instances 的完整 instance list 上限為 15,120 bytes/次 upload；revision unchanged 時不重複上傳。Cube geometry 576 bytes、indices 72 bytes；board VB 80 bytes。這是極小的 geometry/upload workload。除非解析度極高或顯示同步設定特殊，先驗上不應把 ALU、texture bandwidth、EU occupancy、groupshared 或 shader register pressure 當成主要瓶頸。
 - Board plane 覆蓋大部分 client area，其 pixel coverage 可能比 cube geometry 更重要；Board PS 應只有 UV checker/grid 計算。不要引入透明、texture sampling、normal map、shadow map 或多 pass。
 - 兩個 draw calls/frame 是本方案的 CPU/driver submission baseline；instancing 主要避免 945 次個別 draw 和 repeated mesh state，不是聲稱在此 workload 一定比兩次 draw 有高 FPS。
 - Present(1,0) 的 vsync/frame pacing 很可能支配使用者看到的 frame interval；GPU timestamp 只量 GPU command 範圍，不等於 Present 等待、DWM 合成或 scanout latency。
@@ -995,7 +995,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 | 應用程式／D3D11 動作 | Intel Haswell hardware 概念 | 程式設計意義 |
 |---|---|---|
 | CPU 寫 GameState、生成 CubeInstance | CPU-side work，尚未進 3D pipeline | 遊戲碰撞仍由 CPU bitset 完成 |
-| Map WRITE_DISCARD / memcpy / Unmap | driver 管理 dynamic resource 的 CPU/GPU 可見儲存 | 單一連續 stream；不假設實體零複製 |
+| revision change 時的 Map WRITE_DISCARD / memcpy / Unmap | driver 管理 dynamic resource 的 CPU/GPU 可見儲存 | 單一連續 stream；同 revision 的 render frame 不 Map；不假設實體零複製 |
 | IASetVertexBuffers / IASetIndexBuffer / DrawIndexedInstanced | VF (Vertex Fetch) 取得 vertex/index/instance element，按 input format 重組 | slot/stride/offset/step rate 和 HLSL signature 必須一致 |
 | VSSetShader / VS constants | VS threads 在 EU 執行 vertex shader | 每個 cube 頂點使用 instance center、kind、ViewProjection 做 transform |
 | Clip / primitive processing | CLIP fixed-function clipping、primitive assembly/metadata | 不需要 Geometry Shader/Tessellation |
@@ -1005,11 +1005,11 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 | depth test/write、color output | depth/stencil 及 Pixel Backend/Color Calculator | opaque pass、depth write；不啟用 blending |
 | Present(1,0) | DXGI/WDDM/display scheduling path | 不可將 GPU draw timestamp 當作 end-to-end frame latency |
 
-Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM 和 Pixel Backend 列為 3D pipeline stages；其中 CS 負責傳送 3D pipeline commands 並將 constant data 放入 URB；VF 讀取與重組 vertex data 並寫入 Vertex URB Entries；CLIP/SF 為 fixed-function stage；WM 做 rasterization/visibility coverage；Pixel Backend 完成 pixel/depth/color 相關處理。這些是硬體引擎規格，不表示應用程式能直接控制這些單元的排程。
+Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM 和 Pixel Backend 列為 3D pipeline stages；其中 Command Streamer (CS) 負責傳送 3D pipeline commands 並將 constant data 放入 URB。這裡的 CS 是硬體 Command Streamer，不是 D3D11 Compute Shader。VF 讀取與重組 vertex data 並寫入 Vertex URB Entries；CLIP/SF 為 fixed-function stage；WM 做 rasterization/visibility coverage；Pixel Backend 完成 pixel/depth/color 相關處理。這些是硬體引擎規格，不表示應用程式能直接控制這些單元的排程。
 
 ### 10.8 Mesa 原始碼視角及其限制
 
-**版本限制必須先說明：** Mesa 官方 Amber 文件指出，Mesa 21.3 之後非-Gallium DRI drivers（包含 i965）已從主線移除，只在 Amber branch 維護 critical fixes；Intel 舊 GPU 的使用者應依硬體選擇 Iris 或 Crocus。Haswell 屬 Crocus 對應的舊世代範圍。因此，下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。
+**版本限制必須先說明：** Mesa 官方 Amber 文件指出，Mesa 21.3 之後非-Gallium DRI drivers（包含 i965）已從主線移除，只在 Amber branch 維護 critical fixes；Intel 官方 Mesa driver overview 將 Crocus 列為 Intel Gen7 及更早世代的 Gallium driver。Haswell 的 Gen7.5 路徑仍應以 Crocus source 中的 GFX_VERx10=75 dispatch 為依據，而不是只看通用 driver 名稱。下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。因此，下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。
 
 以公開 Mesa i965 source 中可見的職責作對照：
 
@@ -1251,6 +1251,10 @@ Renderer／Win32 integration 測試：
 11. Mesa current Gallium Crocus draw implementation, `crocus_draw.c`。
     https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c
     用途：Haswell 舊世代 Mesa Gallium draw path 的補充參照；cgit 可見 source tree。i965 和 Crocus 是不同 driver 架構，不將函式逐一等同。
+
+12. Mesa driver overview, “Intel Crocus”。
+    https://mesa3d.org/
+    用途：Mesa 專案目前的 driver 概覽將 Crocus 列為 Intel Gen7 及更早世代；Haswell Gen7.5 的具體 generation dispatch 仍以 Crocus source code 為準。
 
 ### 15.3 Microsoft D3D11 / DXGI API 文件
 
