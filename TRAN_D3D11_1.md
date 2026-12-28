@@ -1009,7 +1009,7 @@ Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM �
 
 ### 10.8 Mesa 原始碼視角及其限制
 
-**版本限制必須先說明：** Mesa 官方 Amber 文件指出，Mesa 21.3 之後非-Gallium DRI drivers（包含 i965）已從主線移除，只在 Amber branch 維護 critical fixes；Intel 官方 Mesa driver overview 將 Crocus 列為 Intel Gen7 及更早世代的 Gallium driver。Haswell 的 Gen7.5 路徑仍應以 Crocus source 中的 GFX_VERx10=75 dispatch 為依據，而不是只看通用 driver 名稱。下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。因此，下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。
+**版本與硬體代際限制：** Mesa 官方 Amber 文件指出，Mesa 21.3 之後非-Gallium DRI drivers（包含 i965）已從主線移除，只在 Amber branch 維護 critical fixes。Mesa Project 目前的 driver overview 將 Crocus 列為 Intel Gen7 及更早世代的 Gallium driver；公開 Crocus 原始碼中可見 `GFX_VERx10 == 75` 的 Haswell/Gen7.5 專用分支。這些資料用來理解 Linux Mesa 的 Haswell draw/state/command path，不代表 Windows D3D11 app 會呼叫 Mesa 函式，也不表示兩個作業系統的 driver 實作一對一相同。
 
 以公開 Mesa i965 source 中可見的職責作對照：
 
@@ -1252,9 +1252,13 @@ Renderer／Win32 integration 測試：
     https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c
     用途：Haswell 舊世代 Mesa Gallium draw path 的補充參照；cgit 可見 source tree。i965 和 Crocus 是不同 driver 架構，不將函式逐一等同。
 
-12. Mesa driver overview, “Intel Crocus”。
+補充來源：Mesa Project, “Home — The Mesa 3D Graphics Library”（未標示個人作者）。
     https://mesa3d.org/
-    用途：Mesa 專案目前的 driver 概覽將 Crocus 列為 Intel Gen7 及更早世代；Haswell Gen7.5 的具體 generation dispatch 仍以 Crocus source code 為準。
+    用途：核對 Mesa Project 對 Crocus 的目前 driver 定位；其頁面說明 Crocus 支援 Intel Gen7 及更早世代。Haswell 的 Gen7.5 conditional code 另由 Crocus 原始碼核對。
+
+補充原始碼：Mesa Crocus `crocus_state.c`。
+    https://fossies.org/linux/mesa/src/gallium/drivers/crocus/crocus_state.c
+    用途：公開程式碼索引可見 `GFX_VERx10 == 75` 的分支；此證據用於確認 driver source 對 Gen7.5 有專用路徑，不代表所有 Haswell GPU 的效能或功能相同。
 
 ### 15.3 Microsoft D3D11 / DXGI API 文件
 
