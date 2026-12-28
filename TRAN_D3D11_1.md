@@ -500,13 +500,14 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 
 - 啟動時驗證 QPC frequency 大於 0；將 `LARGE_INTEGER.QuadPart` 先轉成 `uint64_t`，再做無號整數運算。
 - `interval_qpc = (frequency / 1000) * tick_interval_ms + ((frequency % 1000) * tick_interval_ms) / 1000`；不以 `frequency * ms` 直接相乘，避免不必要的中間乘積溢位。每次 loop 重新依目前 tick interval 計算。
-- 每次 message loop 讀取 QPC，計算 elapsed ticks 並加入 accumulator；累加前須防止 `uint64_t` overflow。
+- 每次 message loop 讀取 QPC；確認新 counter 不小於前值後轉為 `uint64_t` 計算 elapsed ticks。累加前使用 `elapsed > UINT64_MAX - accumulator` 檢查，溢位時採 saturating add，而不是讓 accumulator wraparound。
 - accumulator >= interval_qpc 時呼叫 `game_step` 並扣除該次 interval；每次執行後重新讀取 `game.tick_interval_ms`，不可沿用成長前的 interval。
 - 設 `MAX_CATCH_UP_TICKS = 4`。單次 loop 達上限後若仍有完整 tick backlog，將 accumulator clamp 至 `interval_qpc - 1`，明確丟棄過期模擬時間，避免視窗拖曳／debugger 暫停後無限追趕；此策略會使遊戲時間在嚴重停頓時變慢，不補發大量移動。
 - 每次成功 `game_step` 後，若 `render_revision` 改變，設定 `redraw_pending=true`。只在可見且 redraw pending 時 render；WM_PAINT、成功 resize、restore、restart 也會要求 redraw。遊戲沒有動畫，因此不為靜止畫面重複 Present。
 - 不以 WM_TIMER 的到達時間作精確 simulation clock。
-- 使用 `MsgWaitForMultipleObjectsEx`，timeout 設為距離下一個 simulation tick 的剩餘時間；暫停時等待 message，不可 busy-wait。
+- 使用 `MsgWaitForMultipleObjectsEx`，timeout 以整數向上取整換算成毫秒，並飽和限制在 `INFINITE-1`；等待 message 或下一個 simulation tick，不可 busy-wait。
 - 暫停及恢復時都重設 `qpc_previous`，並清零 accumulator，避免暫停時間變成 catch-up ticks。
+- 只有 `status==GAME_RUNNING` 才累積並執行 simulation tick；GAME_PAUSED、GAME_OVER、GAME_WON 時不排下一個 tick，只等待 Windows messages。pause/resume/restart 時重設 `qpc_previous` 並清零 accumulator，避免暫停或終局時間變成 catch-up ticks。
 - 最小化時不 render、不 Map、不 Present；restore 後排程 redraw。
 
 ### 6.3 Window messages
@@ -535,7 +536,7 @@ Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat�
 | window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
 | wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 先宣告 `App app = {0};`，呼叫 app_init/app_run/app_shutdown，回傳 exit code |
 
-Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 對 NULL pointer 執行 no-op Release，且可重複呼叫。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
+Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 對每個 COM 欄位先檢查非 NULL 才呼叫對應 `*_Release` macro，接著設回 NULL；因此可處理全零 Renderer 並可重複呼叫。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
 
 ---
 
@@ -764,7 +765,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_create_swap_chain | private HRESULT(Renderer*, HWND) | CreateSwapChainForHwnd |
 | renderer_create_size_resources | private HRESULT(Renderer*, UINT, UINT) | RTV/depth/DSV/viewport |
 | renderer_create_geometry | private HRESULT(Renderer*) | immutable VB/IB、dynamic instance VB |
-| renderer_create_pipeline | private HRESULT(Renderer*) | D3DCompile、Create*Shader、InputLayout、states、CB |
+| renderer_create_pipeline | private HRESULT(Renderer*) | D3DCompileFromFile、Create*Shader、InputLayout、states、CB |
 | renderer_build_instances | private bool(Renderer*, const GameState*) | 展開路徑、填滿 staging array；不修改 GameState |
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
@@ -893,12 +894,15 @@ GL_snack/
 
 ### 10.2 Header boundary
 
-- game.h：只 include stdbool.h、stdint.h；定義 Cell、Direction、GameStatus、SnakePath、GameState 與 game public API。
-- math3d.h：只 include stdbool.h；定義 Vec3、Mat4 與純數學 API。
-- renderer_d3d11.h：先 define COBJMACROS，再 include windows.h、d3d11_1.h、dxgi1_2.h、stdint.h、stdbool.h、game.h、math3d.h；定義 CubeVertex、BoardVertex、CubeInstance、SceneConstants、Renderer。
-- main_win32.c：include windows.h、profileapi.h、game.h、renderer_d3d11.h；定義 App。
-- renderer_d3d11.c：include d3dcompiler.h；Game module 不得依賴 D3D compiler。
-- HLSL source 不 include 到 C translation unit。
+- game.h：只 include `<stdbool.h>`、`<stdint.h>`；定義 Cell、CellState、Direction、GameStatus、SnakePath、GameState 與 game public API。它不得 include Windows、DXGI 或 D3D headers。
+- math3d.h：只 include `<stdbool.h>`；定義 Vec3、Mat4 與純數學 API，不依賴 Win32/D3D。
+- 在第一次 include 任何 D3D／DXGI COM interface headers 前定義 `COBJMACROS`。renderer_d3d11.h include `<windows.h>`、`<d3d11_1.h>`、`<dxgi1_2.h>`、`<stdint.h>`、`<stdbool.h>`、`<stddef.h>`、game.h、math3d.h；定義 CubeVertex、BoardVertex、CubeInstance、SceneConstants、Renderer。
+- main_win32.c：include windows.h、profileapi.h、game.h、renderer_d3d11.h；定義 App，不直接呼叫 COM methods。
+- game.c：只 include game.h 與必要的標準 C headers（例如 `<string.h>`）；不得 include Windows、DXGI、D3D headers。
+- math3d.c：include math3d.h、`<math.h>`；不依賴 Win32/D3D。
+- renderer_d3d11.c：include renderer_d3d11.h、`<d3dcompiler.h>`、`<stddef.h>`、`<string.h>` 及實際使用的標準 C headers；所有 COM methods 均使用 COBJMACROS。
+- test_game.c：只 include game.h 與測試所需標準 C headers；純遊戲核心測試不得連結或載入 D3D11。
+- HLSL source 不 include 到 C translation unit；GCC 不編譯 `.hlsl`。
 
 ### 10.3 Math3d contract
 
@@ -930,9 +934,13 @@ bool math3d_ortho_lh(float width, float height, float near_z, float far_z, Mat4 
 
 ### 10.4 UCRT64 build
 
-建置目標為 UCRT64 MinGW-w64 GCC；連結 d3d11、dxgi、d3dcompiler、user32、gdi32、kernel32 等實際使用的系統 libraries；使用 Unicode entry point 時加上 MinGW-w64 的 `-municode`，視窗程式加上 `-mwindows`。先採 C11、警告開啟、Release 使用 -O2；不要預設 -ffast-math，因為它會放寬浮點語意，對此 workload 沒有已證明收益。
+建置目標為 MSYS2 UCRT64 shell 內的 MinGW-w64 GCC；所有 `.c` 明確以 `-std=c11` 編譯，不可讓 GCC 以 C++ compiler 處理。一般 C flags 至少包含 `-std=c11 -Wall -Wextra -Wpedantic`；Debug 使用 `-O0 -g3`，Release 使用 `-O2 -DNDEBUG`。不要預設 `-ffast-math`，因為它會放寬浮點語意，對此 workload 沒有已證明收益。
 
-Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須將 CSO 產物和 shader source 版本管理策略寫清楚。不得同時把 runtime compile 與外部 compiler pipeline 當成兩套正式路徑。
+Windows target macros 使用 `-D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE`。`wWinMain` 使用 `-municode` 選擇 Unicode CRT entry point，GUI subsystem 使用 `-mwindows`。依本專案實際呼叫連結 `-ld3d11 -ldxgi -ld3dcompiler -luuid -luser32 -lgdi32 -lm`；`-luuid` 用於連結 QueryInterface 所需的 IID symbols，`-lm` 用於 math3d 的標準數學函式。
+
+純 C 遊戲測試必須能單獨編譯，例如 `gcc -std=c11 -Wall -Wextra -Wpedantic -Iinclude src/game.c tests/test_game.c -o test_game.exe`；該測試不得需要 Windows/D3D headers 或 D3D libraries。完整應用程式再連結 Win32/D3D11 libraries。Debug build 如設定 `D3D11_CREATE_DEVICE_DEBUG`，缺少對應 Debug Layer 時應明確回報啟動失敗，不得靜默移除 flag 後把該次執行記為 Debug Layer 測試。
+
+Runtime shader compile 固定採用 `D3DCompileFromFile` 載入 `shaders/snake.hlsl`；shader path 以 executable directory 為基準，不依賴 process current working directory。若將來改成 build-time compile，須同時更新本節、Renderer init、輸出檔案配置及測試，不可把 runtime compile 與外部 compiler pipeline 當成兩套正式路徑。
 
 「獨立於 MSYS2」表示 executable 不依賴 MSYS2 安裝目錄或 MSYS runtime DLL；不代表可脫離 Windows UCRT、D3D11、DXGI 等系統元件。以乾淨 Windows 10/11 測試 DLL dependencies。
 
@@ -994,7 +1002,13 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 - bounded mapping 必須使用 xorshift32 非零 domain 的 rejection formula；不得改回 rand()%bound。
 - board 剩餘空格數為 n 時，選 k-th empty 的索引必須落在 0..n-1。
 
-### 11.6 Renderer tests
+### 11.6 Math3d tests
+
+- identity matrix、matrix multiplication、row-vector convention、look-at LH 與 orthographic LH projection 的已知輸入／輸出。
+- eye==target、up 與 forward 平行、零向量 normalize、near/far 不合法、width/height 非正值均回傳 false，不產生 NaN/Inf。
+- CPU matrix 排列與 HLSL `row_major`、`mul(row_vector, matrix)` 一致。
+
+### 11.7 Renderer tests
 
 - 實際 Feature Level、D3D11.1 interfaces、adapter description 有 log。
 - strict 11_1 與 explicit 11_0 compatibility mode 行為正確。
@@ -1007,7 +1021,7 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 - Debug Layer/InfoQueue 無 invalid binding、resource hazard、buffer overrun 或 live object leak。
 - resize 前釋放所有 back-buffer references；反覆 resize 不累積 COM objects。
 
-### 11.7 完成條件
+### 11.8 完成條件
 
 - 純 C game tests 全部通過，含 differential tests。
 - UCRT64 Debug/Release 編譯成功。
@@ -1114,8 +1128,8 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 13. “D3D11_FEATURE_DATA_D3D11_OPTIONS structure”
     https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_feature_data_d3d11_options
 
-14. “D3DCompile function”
-    https://learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dcompile
+14. “D3DCompileFromFile function”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dcompilefromfile
 
 15. “QueryPerformanceCounter function” and “MsgWaitForMultipleObjectsEx function”
     https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter
@@ -1126,39 +1140,45 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
     https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_query_data_timestamp_disjoint
     https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata
 
+17. MinGW-w64 project headers `d3d11.h`, `d3d11_1.h` and `dxgi1_2.h`（MinGW-w64 project contributors；headers 未標示單一個人作者）。
+    https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3d11.h
+    https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3d11_1.h
+    https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/dxgi1_2.h
+    用途：核對 MinGW-w64 C interface、`COBJMACROS`、ID3D11Device／Context／Factory2 的 vtable macros。實際編譯前仍須以當前 MSYS2 UCRT64 套件內的 headers 為準。
+
 ### 14.3 Intel / Mesa
 
-17. Intel Corporation, “Intel® Core™ i5-4200U Processor Specifications”
+18. Intel Corporation, “Intel® Core™ i5-4200U Processor Specifications”
     https://www.intel.com/content/www/us/en/products/sku/75459/intel-core-i54200u-processor-3m-cache-up-to-2-60-ghz/specifications.html
 
-18. Intel Corporation, “Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family; Volume 7: 3D Media GPGPU Engine (Haswell)”
+19. Intel Corporation, “Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family; Volume 7: 3D Media GPGPU Engine (Haswell)”
     https://cdrdv2-public.intel.com/690973/intel-gfx-prm-osrc-hsw-3d-media-gpgpu-engine_0.pdf
 
-19. Mesa Project, “Amber Branch”
+20. Mesa Project, “Amber Branch”
     https://docs.mesa3d.org/amber.html
 
-20. Mesa source, `include/pci_ids/i965_pci_ids.h`
+21. Mesa source, `include/pci_ids/i965_pci_ids.h`
     https://github.com/grate-driver/mesa/blob/master/include/pci_ids/i965_pci_ids.h
 
-21. Mesa i965 source, `brw_draw.c`, `brw_draw_upload.c`, `genX_state_upload.c`, `gfx7_urb.c`, `brw_batch.c`
+22. Mesa i965 source, `brw_draw.c`, `brw_draw_upload.c`, `genX_state_upload.c`, `gfx7_urb.c`, `brw_batch.c`
     https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_draw.c
     https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_draw_upload.c
     https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/genX_state_upload.c
     https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/gfx7_urb.c
     https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_batch.c
 
-22. Mesa Crocus source, `crocus_draw.c` and `crocus_state.c`
+23. Mesa Crocus source, `crocus_draw.c` and `crocus_state.c`
     https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c
     https://fossies.org/linux/mesa/src/gallium/drivers/crocus/crocus_state.c
 
 ### 14.4 本專案的 D3D11.1 optimization index
 
-23. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；JSS 官方作者說明明確列出 manuscript 與 software peer review；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
+24. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；JSS 官方作者說明明確列出 manuscript 與 software peer review；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
     https://www.jstatsoft.org/article/view/v008i14
     DOI: https://doi.org/10.18637/jss.v008.i14
     JSS peer-review process: https://www.jstatsoft.org/authors
 
-24. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
+25. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
     用途：查核 D3D11.1 capability、Map/NO_OVERWRITE、timestamp query、synchronization 的 API 邊界。只採用與 GL_snack workload 相符的原則；不移植 Silk 專屬 solver、hosiery、compute 或材質流程。
 
