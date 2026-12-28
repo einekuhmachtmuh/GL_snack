@@ -630,7 +630,7 @@ Instance：
 - Board 使用單一 4-vertex triangle strip；頂點順序固定為 A=(-17.5,0,+13.5)、B=(+17.5,0,+13.5)、C=(-17.5,0,-13.5)、D=(+17.5,0,-13.5)，對應 UV A=(0,0)、B=(35,0)、C=(0,27)、D=(35,27)，從 +Y 方向看時第一個三角形 winding 朝 +Y。Pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
 - Camera 使用 left-handed orthographic top-down view：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)；near/far 為 0.1/50；正規棋盤投影 width=38.5、height=29.7。viewport 以 letterbox 保持 board aspect 35:27，避免視窗比例改變時格子被拉伸。
 - RasterizerState 使用 solid fill、back-face culling、FrontCounterClockwise=FALSE、DepthClipEnable=TRUE；cube 各面 index winding 必須從面外側看為 clockwise，與 D3D 預設 front-face convention 一致。
-- Light 使用固定 normalized directional vector；snake 所有 cubes 同色，berry 使用紅色。第一版不加入 shadow map、texture 或 transparency。
+- Light 使用固定 normalized directional vector；CUBE_HEAD 使用原始灰色、CUBE_BODY 使用白色、CUBE_BERRY 使用紅色。第一版不加入 shadow map、texture 或 transparency。
 
 ### 7.6 Scene constant buffer
 
@@ -650,6 +650,7 @@ typedef struct SceneConstants {
 - C 使用 sizeof/offsetof/_Static_assert。
 - HLSL cbuffer b0 使用 row_major float4x4 view_proj，後接相同順序五個 float4。
 - Row-vector convention：mul(float4(position,1), view_proj)。
+- `body_color=(1,1,1,1)`、`berry_color=(1,0,0,1)`；head color 不增加 CB 欄位，由 Cube PS 對 CUBE_HEAD 使用固定 RGB=(0.588235,0.588235,0.588235)，以維持 144-byte CB。
 - D3D11 constant buffer ByteWidth 為 16-byte multiple；144 bytes 合法。
 - 不使用 D3D11.1 ConstantBufferOffsetting/SetConstantBuffers1：只有一個小型 CB，suballocation 沒有價值。
 
@@ -664,7 +665,7 @@ HLSL entrypoints：
 | Cube VS | cube_vs_main | vs_5_0 | POSITION0, NORMAL0, INSTANCECENTER0, INSTANCEKIND0 |
 | Cube PS | cube_ps_main | ps_5_0 | SV_POSITION, world normal, nointerpolation kind |
 
-Board PS 只做 checker/grid color；Cube PS 只做 kind-based head/body/berry color 與 ambient + diffuse lighting。全部 opaque，alpha=1；不建立 SRV、SamplerState、BlendState 或 texture。
+Board PS 只做 checker/grid color（整體維持黑／近黑視覺，不引入紋理）；Cube PS 按 kind 選色：CUBE_HEAD 使用灰色常數、CUBE_BODY 使用 b0.body_color、CUBE_BERRY 使用 b0.berry_color，再套用 ambient + diffuse lighting。全部 opaque，alpha=1；不建立 SRV、SamplerState、BlendState 或 texture。
 
 Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 inverse-transpose，因為不做 non-uniform scale/shear。保留原始配色：head 為 RGB=(0.588235,0.588235,0.588235)，body 為白色，berry 為紅色；Instance kind 區分 head/body/berry，因此不必增加 draw call 或 per-instance pipeline state。
 
