@@ -356,9 +356,13 @@ bool game_validate_invariants(const GameState *g);
 |---|---|
 | `game_cell_in_bounds` | 檢查 cell 座標 |
 | `game_cell_index` | bounds check 後計算 row-major index |
+| `game_board_clear_all` | 清零全部 BOARD_BYTES；只供 init/reset 使用 |
 | `game_board_get` | 取得 2-bit cell state |
 | `game_board_set` | 設定 2-bit cell state |
 | `game_direction_opposite` | 回傳反方向 |
+| `game_run_encode` | 驗證 direction/steps 後將 2-bit direction 與 10-bit steps 編入 uint16_t；非法輸入回報失敗 |
+| `game_run_decode_direction` | 從有效 run code 取 bits 10..11 |
+| `game_run_decode_steps` | 從有效 run code 取 bits 0..9 |
 | `game_cell_step` | 依 Direction 對 Cell 加減一格；檢查邊界後才寫入 out，越界回傳 false，不得讓 uint8_t wraparound |
 | `game_run_append_head` | 將新 head edge 合併到最新 run 或新增 run |
 | `game_run_remove_tail_edge` | tail 前進一格並縮短／移除 oldest run |
@@ -372,6 +376,7 @@ Private declarations (all `static` in game.c):
 ```c
 static bool game_cell_in_bounds(Cell c);
 static uint16_t game_cell_index(Cell c);
+static void game_board_clear_all(GameState *g);
 static CellState game_board_get(const GameState *g, Cell c);
 static void game_board_set(GameState *g, Cell c, CellState state);
 static bool game_cell_step(Cell from, Direction direction, Cell *out);
@@ -589,18 +594,7 @@ Board：
 
 Instance：
 
-```c
-typedef enum CubeKind {
-    CUBE_SNAKE = 1,
-    CUBE_BERRY = 2
-} CubeKind;
-
-typedef struct CubeInstance {
-    float center[3];
-    uint32_t kind;
-} CubeInstance;
-```
-
+- `CubeKind` 與 `CubeInstance` 的唯一 C 定義位於 7.9；不得在多個 header 重複宣告。
 - stride 16 bytes；kind offset 12。
 - slot 0：CubeVertex，per-vertex，stride 24。
 - slot 1：CubeInstance，per-instance，stride 16，step rate 1。
@@ -682,6 +676,11 @@ typedef struct BoardVertex {
     float position[3];
     float uv[2];
 } BoardVertex; /* 20 bytes */
+
+typedef enum CubeKind {
+    CUBE_SNAKE = 1,
+    CUBE_BERRY = 2
+} CubeKind;
 
 typedef struct CubeInstance {
     float center[3];
