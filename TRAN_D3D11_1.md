@@ -236,8 +236,15 @@ GL_snack/
 | `game_occupancy_test` | Private | `bool (const GameState *g, Cell c)` | 對已驗證 Cell 回傳 bit 狀態，不修改 g |
 | `game_occupancy_set` | Private | `void (GameState *g, Cell c)` | 設定對應 bit；只在 c 已通過 bounds check 後呼叫 |
 | `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
-| `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |
-| `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
+| `game_rng_next` | Private | `uint32_t (GameState *g)` | 使用 xorshift32：依序執行 `x ^= x << 13`、`x ^= x >> 17`、`x ^= x << 5`，將結果寫回 `rng_state` 並回傳；state 不可為 0 |
+| `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；以 `threshold = (uint32_t)(-bound) % bound` rejection sampling，重抽直到 `r >= threshold`，再回傳 `r % bound`；不可直接使用有 modulo bias 的 `rand()%bound` |
+
+PRNG 初始化與 berry 選擇：
+
+- `seed==0` 時替換成固定非零常數 `0x6D2B79F5`，避免 xorshift32 的全零吸收狀態。
+- 每次 PRNG 更新都使用 32-bit unsigned wraparound；不可對 signed integer 做 overflow。
+- `game_spawn_berry` 先計算空格總數 `empty_count`；若為 0 回傳 false；否則使用 `game_rng_bounded(g, empty_count)` 選第 k 個空格，再從 board index 0..944 掃描並選出第 k 個未佔用格。這使每個空格被選到的機率相同，最多掃描 945 格，只在生成 berry 時執行。
+
 | `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_step 或 game_reset 在完成 instance-list 變更後呼叫；game_init 直接設定為 1 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON`；不自行遞增 render_revision，由完成本 tick 的 caller 統一遞增 |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
@@ -290,6 +297,14 @@ Window class name 和 title 使用固定 UTF-16 string constant，不需要在 A
 
 
 Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
+
+### 3.2.1 Header include 與 C COM 巨集次序
+
+- `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；不 include Windows/D3D headers。
+- `math3d.h`：只 include `<stdbool.h>`。
+- `renderer_d3d11.h`：先定義 `COBJMACROS`，再 include `<windows.h>`、`<d3d11_1.h>`、`<dxgi1_2.h>`、`<stdint.h>`、`<stdbool.h>`，最後 include `game.h` 和 `math3d.h`。此 header 定義 `CubeKind`、`CubeInstance`、`CubeVertex`、`BoardVertex`、`SceneConstants)、`Renderer`。
+- `main_win32.c` include `<windows.h>`、`<profileapi.h>`、`<stdint.h>`、`<stdbool.h>`、`game.h`、`renderer_d3d11.h`。不得 include HLSL source 作為 C header。
+- `d3dcompiler.h` 只由 `renderer_d3d11.c` include；runtime shader compile 在 Renderer 中執行，不讓 Game module 依賴 D3D compiler。
 
 ### 3.3 Math3d 型別與函式契約
 
@@ -1155,6 +1170,20 @@ Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM �
 對本程式最重要的映射是：D3D11 InputLayout/VertexBuffer/IndexBuffer/instance step rate 最終要被 Intel Windows driver 轉換成 VF 可消化的 vertex state；D3D11 shader/constants 轉成 VS/PS state 與 GPU-visible data；DrawIndexedInstanced 變成 primitive processing/draw command；driver 管理 command batches、state packets、resource residency 與 synchronization。Mesa i965 source 可以幫助理解這一類 driver 工作，但 D3D11 app 在 Windows 上使用的是 Windows Intel WDDM UMD/KMD，不會呼叫 Mesa 的 `brw_*` 函式。
 
 不要從 Mesa source 將 `gfx7_l3_state`、URB partition、EU threads、register allocation 或 batch packet 數寫死在 GL_snack；這些是 driver/hardware scheduling responsibility。使用 D3D11 API、穩定 input layout、少量 state change 和簡單 shader 即足夠。
+
+### 10.9 Crocus Gallium draw/state 路徑：與 i965 分開理解
+
+Crocus 是目前 Mesa 針對 Intel Gen7 及更早硬體的 Gallium driver；Mesa Project driver page 明確指出它源自 Iris 與舊 i965 driver，但不是 Intel 官方支援／背書的 driver。Haswell 的 Gen7.5 路徑可在 Crocus source 中看到 `GFX_VERx10 == 75` 的專用分支。這條路徑適合作為現代 Mesa Gallium 架構的補充參照，但它仍是 Linux OpenGL/Gallium driver，不是 Windows D3D11 UMD。
+
+公開 Crocus source 的 draw path：
+
+1. `crocus_state.c` 初始化 `pipe_context` 時，把 `ctx->draw_vbo` 設為 `crocus_draw_vbo`；vertex buffer 等 state setters 也由同一 context 接收。
+2. Gallium frontend 呼叫 `pipe_context::draw_vbo` 後進入 `crocus_draw_vbo`。此函式檢查 zero-count/zero-instance、conditional rendering、shader update、必要的 resolve/flush，再進入 direct 或 indirect draw path。
+3. Direct draw 進入 `crocus_simple_draw_vbo`：呼叫 `crocus_batch_maybe_flush` 和 `crocus_require_statebuffer_space` 確保 batch/state storage 空間，再呼叫 `crocus_update_draw_parameters`，最後透過 generation vtable 呼叫 `upload_render_state`。
+4. `crocus_state.c::crocus_upload_render_state` 讀取 context dirty flags，將已變更的 pipeline/resource state pack 成 Gen-specific command packets 並寫入 render batch。Crocus source comment 將「create/bind/track state」與「draw-time upload」分成兩個階段；可重用 state 會盡可能預先轉成 command packet，draw 時再複製到 batch。
+5. Crocus 最後提交 Intel hardware command stream；GPU 依 Command Streamer、VF、VS、CLIP、SF、WM、Pixel Backend 等 Haswell pipeline stages 執行。這些 driver helper 不應成為 GL_snack 自己的函式；應用程式只呼叫 D3D11 API，讓 Windows Intel WDDM driver 完成對應轉換。
+
+這條 Crocus 路徑提供的設計啟示只有三個：固定 state/resource 可重用；只對 dirty state 重新產生／提交硬體 state；draw command 與 state upload 分離。本專案已用固定 VB/IB、固定 shader/layout/state objects 和兩次 draw 實現相同方向，不應在使用者程式再複製 Gallium dirty-state machinery 或 Intel packet packing。
 
 ## 11. 重寫分階段與驗收條件
 
