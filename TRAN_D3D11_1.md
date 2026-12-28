@@ -199,6 +199,8 @@ typedef enum Direction {
     DIR_LEFT = 3
 } Direction;
 
+Grid direction mapping is fixed: UP decrements z; RIGHT increments x; DOWN increments z; LEFT decrements x. Bounds are checked before arithmetic so uint8_t coordinates never wrap.
+
 enum {
     SNAKE_RUN_CAPACITY = BOARD_CELLS - 1, /* 944 */
     RUN_STEPS_MASK = 0x03FFu,             /* 10 bits */
@@ -255,6 +257,7 @@ typedef struct GameState {
     uint8_t has_berry;
     GameStatus status;
     uint32_t score;
+    uint32_t tick_interval_ms; /* original speed progression; initial 102 ms */
     uint32_t rng_state;
     uint64_t render_revision;
 } GameState;
@@ -263,6 +266,8 @@ typedef struct GameState {
 `Cell` 只使用 0..34、0..26，兩個 coordinate 均可由 uint8_t 表示。建置時以 `_Static_assert(sizeof(Cell)==2)` 檢查目標 ABI；不將此 struct 直接當 GPU vertex ABI。
 
 `GameState` 是純 C 核心資料；`game.h` 不 include Windows、D3D11、DXGI 或 OpenGL headers。enum 的 C storage size 不屬於 GPU ABI；renderer 只將轉換後的 `uint32_t kind` 上傳。
+
+初始狀態固定為 head=(17,13)、body=(17,14)、tail=(17,15)，方向 DIR_UP；tail→head 的 run chain 初始只有一段 DIR_UP、steps=2。Board map 設定這三格為 CELL_SNAKE，再由 game_spawn_berry 選一個 EMPTY cell。score=0、tick_interval_ms=102、status=GAME_RUNNING、has_pending_direction=0。這個初始配置讓蛇位於 35×27 棋盤中央附近，且與原始三節直線蛇一致。
 
 ### 4.4 Circular run chain 的索引
 
@@ -362,6 +367,27 @@ bool game_validate_invariants(const GameState *g);
 | `game_spawn_berry` | 從 EMPTY cells 等機率選出一格；無空格回傳 false |
 | `game_mark_render_changed` | revision 遞增並跳過保留值 0 |
 
+Private declarations (all `static` in game.c):
+
+```c
+static bool game_cell_in_bounds(Cell c);
+static uint16_t game_cell_index(Cell c);
+static CellState game_board_get(const GameState *g, Cell c);
+static void game_board_set(GameState *g, Cell c, CellState state);
+static bool game_cell_step(Cell from, Direction direction, Cell *out);
+static Direction game_direction_opposite(Direction direction);
+static uint16_t game_run_encode(Direction direction, uint16_t steps);
+static Direction game_run_decode_direction(uint16_t code);
+static uint16_t game_run_decode_steps(uint16_t code);
+static bool game_run_append_head(SnakePath *snake, Direction direction);
+static bool game_run_remove_tail_edge(SnakePath *snake);
+static uint32_t game_rng_next(GameState *g);
+static uint32_t game_rng_bounded(GameState *g, uint32_t bound);
+static bool game_spawn_berry(GameState *g);
+static void game_mark_render_changed(GameState *g);
+```
+
+
 ### 5.3 PRNG 與 seed 政策
 
 不要使用全域 `srand()/rand()`：它會把 RNG state 放在 C runtime global state，讓測試、重播與其他模組互相影響。也不要把蛇的 turn count、run_count 或 path bytes 混入每次 random draw；蛇身形狀和遊戲狀態不是熵來源。
@@ -380,7 +406,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 3. 設 `limit=domain-(domain%bound)`。
 4. 若 `r>=limit`，重抽；否則回傳 `r%bound`。
 
-前置條件 `bound>0)。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。可以用 QPC 與 GetTickCount64 組合一個非密碼學 seed，但 seed 只初始化 PRNG 一次，不是每次 spawn 的 random value，也不需要 `seed % empty_count`。
+前置條件 `bound>0`。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。可以用 QPC 與 GetTickCount64 組合一個非密碼學 seed，但 seed 只初始化 PRNG 一次，不是每次 spawn 的 random value，也不需要 `seed % empty_count`。
 
 ### 5.4 每 tick 唯一更新順序
 
@@ -396,7 +422,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 8. 若不是成長，先清除舊 tail cell 的 board state。若舊 length>1，執行 `game_run_remove_tail_edge`；若舊 length==1，將 tail 暫時視為新位置。
 9. 將 next_cell 設為 CELL_SNAKE。
 10. 若舊 length==1 且不成長，設定 tail_cell=head_cell=next_cell、run_count=0、length=1。否則 append head edge 並設定 head_cell=next_cell；成長時 length++，普通移動時 length 不變。
-11. 若成長，score++，並在 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
+11. 若成長，score++；若新 length<41 且 tick_interval_ms>28，將 tick_interval_ms 減 2（原版從 102 ms 起，每次成長逐步加速，到 length=40 時為 28 ms，之後維持 28 ms）。再於 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
 12. 本 tick 的蛇身／berry 視覺資料變更完成後，只呼叫一次 game_mark_render_changed。
 13. Debug/Test 呼叫 game_validate_invariants；Release 不要求每 tick 全盤掃描。
 
@@ -462,7 +488,7 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 
 ### 6.2 Message loop 與 timing
 
-使用 QueryPerformanceCounter/QueryPerformanceFrequency 作固定步長 accumulator：
+使用 QueryPerformanceCounter/QueryPerformanceFrequency 作固定步長 accumulator；每次 loop 以目前 `game.tick_interval_ms` 換算 simulation interval，berry growth 更新該欄位後立即影響後續 tick schedule：
 
 - tick duration 以 QPC ticks 表示，避免每次轉成浮點秒累積誤差。
 - 每次 message loop 計算 elapsed ticks，加到 accumulator。
@@ -582,6 +608,15 @@ typedef struct CubeInstance {
 - instance count = snake.length + (has_berry ? 1 : 0)，永遠 <=945。
 - 不使用 8-byte compact layout；省下約 7.5 KB upload 不值得增加第二套 ABI/format/coordinate conversion path。
 
+### 7.5.1 World coordinates、board 與 camera
+
+- Cell center 的 world mapping：x = cell.x - 17.0f；z = 13.0f - cell.z；y = 0.25f。
+- Board plane 位於 y=0，world bounds 為 x∈[-17.5,17.5]、z∈[-13.5,13.5]；棋盤尺寸比例固定 35:27。
+- Snake/berry cube 的初始尺寸為 0.86 × 0.50 × 0.86 world units；cube center y=0.25，底面與 board plane 接觸，格與格之間保留約 0.14 unit 間距。
+- Board 使用單一 4-vertex triangle strip；UV 從 (0,0) 到 (35,27)，pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
+- Camera 使用 left-handed orthographic top-down view：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)；near/far 為 0.1/50。viewport 以 letterbox 保持 board aspect 35:27，避免視窗比例改變時格子被拉伸。
+- Light 使用固定 normalized directional vector；snake 所有 cubes 同色，berry 使用紅色。第一版不加入 shadow map、texture 或 transparency。
+
 ### 7.6 Scene constant buffer
 
 ```c
@@ -700,18 +735,6 @@ typedef struct Renderer {
 
 Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。App 不直接操作 COM pointers。
 
-- ID3D11Device、ID3D11DeviceContext。
-- ID3D11Device1、ID3D11DeviceContext1（可選）。
-- IDXGISwapChain1、ID3D11RenderTargetView。
-- depth ID3D11Texture2D、ID3D11DepthStencilView。
-- cube/board VS/PS、InputLayouts、RasterizerState、DepthStencilState。
-- cube VB/IB、board VB、instance VB、Scene CB。
-- CPU staging CubeInstance[945]。
-- instance_count、uploaded_render_revision、upload_valid。
-- viewport、width、height、actual_feature_level、adapter description。
-
-Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。App 不直接操作 COM pointers。
-
 | 函式 | 介面 | 契約 |
 |---|---|---|
 | renderer_init | HRESULT(Renderer*, HWND, UINT, UINT, bool require_11_1) | device/swapchain/size resources/pipeline/geometry；失敗後可安全 shutdown |
@@ -726,13 +749,6 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_build_instances | private bool(Renderer*, const GameState*) | 展開路徑、填滿 staging array；不修改 GameState |
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
-| renderer_create_device | private HRESULT(Renderer*, bool require_11_1) | 建立 hardware device，檢查 feature level，QueryInterface 11.1 interfaces，記錄 adapter |
-| renderer_create_swap_chain | private HRESULT(Renderer*, HWND) | 建立 HWND flip-model swap chain |
-| renderer_create_size_resources | private HRESULT(Renderer*, UINT, UINT) | 建立 back-buffer RTV、depth texture/DSV、viewport |
-| renderer_create_geometry | private HRESULT(Renderer*) | 建立 immutable board/cube VB/IB 與 dynamic instance VB |
-| renderer_create_pipeline | private HRESULT(Renderer*) | D3DCompile、Create*Shader、CreateInputLayout、固定 states、Scene CB |
-| renderer_build_instances | private bool(Renderer*, const GameState*) | 展開蛇節與 berry 到 CPU staging；不得修改 GameState |
-| renderer_upload_instances | private HRESULT(Renderer*) | 只在 revision changed/upload invalid 時 WRITE_DISCARD Map/copy/Unmap |
 
 C source 使用一致的 COM 呼叫方式。若採 COBJMACROS，必須在 include Windows/D3D headers 前 define，並使用對應宏；不得把 C++ 的 `context->Map(...)` 寫法直接放入 C source。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
