@@ -598,14 +598,14 @@ D3D11.1 文件已建議 HWND desktop app 使用 `CreateSwapChainForHwnd` 一類�
 處理 `WM_SIZE`：
 
 1. 若 width 或 height 為 0（最小化），暫停 resize／render。
-2. 從 immediate context 解除 render target 綁定；必要時 `ClearState()`。
-3. Release 舊 RTV、DSV、depth texture，以及所有持有 back buffer 的 reference。
-4. 呼叫 `ResizeBuffers`。
+2. 呼叫 `OMSetRenderTargets(0,NULL,NULL)` 解除 RTV/DSV binding。
+3. Release 舊 RTV、DSV、depth texture，以及所有持有 back buffer 的 reference；若之前將 back-buffer resource 另外取得並保留，該 reference 也必須 Release。
+4. 呼叫 `ResizeBuffers`。正常 resize 不呼叫 `ClearState()`，以免清除與 back buffer 無關的固定 pipeline bindings。
 5. 重新取得 back buffer、建立 RTV、depth texture、DSV。
 6. 更新 viewport 和 projection aspect ratio。
 7. 恢復 render target binding。
 
-`ResizeBuffers` 前必須釋放 back buffer 的直接與間接 reference；只釋放 RTV 而仍把 back buffer 綁在 context 上，仍可能 resize 失敗。每一步檢查 HRESULT。
+`ResizeBuffers` 前必須解除 context 對 back buffer 的 binding，並釋放 back buffer 的直接與間接 reference；只 Release RTV 而仍把它綁在 context 上，仍可能 resize 失敗。`GetBuffer` 的暫時 reference 也應在建立 RTV 後立即 Release。每一步檢查 HRESULT。
 
 ### 6.5 D3D11 resource 配置策略與 CPU→GPU 更新路徑
 
@@ -731,6 +731,74 @@ typedef struct SceneConstants {
 
 `sizeof(SceneConstants)==144`，各 float4 欄位 offset 為 64、80、96、112、128 bytes；C 使用 `sizeof`、`offsetof`、`_Static_assert` 驗證。HLSL 對應 `cbuffer SceneCB : register(b0)`，宣告 `row_major float4x4 view_proj` 及相同次序的五個 float4。Buffer 使用 `D3D11_BIND_CONSTANT_BUFFER`、`D3D11_USAGE_DEFAULT`、ByteWidth=144，只有 camera/lighting/color 變更時才呼叫 `UpdateSubresource`。禁止在 HLSL 與 C 兩邊各自再轉置矩陣。
 
+`CubeVertex` 與 `BoardVertex` 的 C ABI：
+
+```c
+typedef struct CubeVertex {
+    float position[3];
+    float normal[3];
+} CubeVertex; /* exactly 24 bytes */
+
+typedef struct BoardVertex {
+    float position[3];
+    float uv[2];
+} BoardVertex; /* exactly 20 bytes */
+```
+
+以 `_Static_assert(sizeof(CubeVertex)==24)`、`_Static_assert(sizeof(BoardVertex)==20)` 驗證，不得依賴編譯器對 `float3` 的隱含 padding。
+
+`Renderer` 的具體欄位規格（定義在 `renderer_d3d11.h`）：
+
+```c
+typedef struct Renderer {
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    ID3D11Device1 *device1;
+    ID3D11DeviceContext1 *context1;
+    IDXGIDevice *dxgi_device;
+    IDXGIAdapter *adapter;
+    IDXGIFactory2 *factory2;
+    IDXGISwapChain1 *swap_chain;
+
+    ID3D11RenderTargetView *rtv;
+    ID3D11Texture2D *depth_texture;
+    ID3D11DepthStencilView *dsv;
+
+    ID3D11Buffer *board_vb;
+    ID3D11Buffer *cube_vb;
+    ID3D11Buffer *cube_ib;
+    ID3D11Buffer *instance_vb;
+    ID3D11Buffer *scene_cb;
+
+    ID3D11VertexShader *board_vs;
+    ID3D11PixelShader *board_ps;
+    ID3D11InputLayout *board_layout;
+    ID3D11VertexShader *cube_vs;
+    ID3D11PixelShader *cube_ps;
+    ID3D11InputLayout *cube_layout;
+    ID3D11RasterizerState *rasterizer_state;
+    ID3D11DepthStencilState *depth_state;
+
+    CubeInstance cpu_instances[BOARD_CELLS];
+    UINT instance_count;
+    uint64_t uploaded_render_revision;
+    bool upload_revision_valid;
+
+    D3D11_VIEWPORT viewport;
+    UINT width, height;
+    D3D_FEATURE_LEVEL actual_feature_level;
+    D3D_DRIVER_TYPE actual_driver_type;
+    DXGI_ADAPTER_DESC adapter_desc;
+    HRESULT last_hresult;
+    bool initialized;
+    bool minimized;
+} Renderer;
+```
+
+`Renderer` 只保存擁有 reference 的 COM pointer。從 swap chain `GetBuffer(0)` 取得的暫時 `ID3D11Texture2D*` 在建立 RTV 後立即 Release，不另存為欄位；back buffer 的長期存活由 swap chain/RTV 管理。所有 COM pointer 初值必須為 NULL；每個建立步驟成功才寫入欄位。size resources 只包含 rtv/depth_texture/dsv，resize 不釋放 device、shader、static geometry 或 instance_vb。
+
+
+
 
 
 `Renderer` 是所有 GPU COM reference 的唯一 owner，至少包含：
@@ -787,7 +855,7 @@ typedef struct SceneConstants {
 
 靜態 cube mesh：
 
-- `CubeVertex`：`float position[3]` + `float normal[3]`，stride = 24 bytes。
+- `CubeVertex`：`float position[3]` + `float normal[3]`，stride = 24 bytes；C structure definition 以 6.9 節為準。
 - 24 vertices：每個面 4 vertices，以面為單位提供獨立法線，避免 cube 面法線被錯誤平滑。
 - 36 個 `uint16_t` indices：每面 2 triangles，共 12 triangles；index buffer size = 72 bytes。
 - Cube VB/IB 使用 `D3D11_USAGE_IMMUTABLE`，建立後永不更新。
@@ -822,7 +890,7 @@ HLSL input semantic name/index、型別、順序及 slot/stride/offset 必須與
 
 Board geometry：
 
-- `BoardVertex` 為 position float3 + UV float2，stride 20 bytes。
+- `BoardVertex` 為 position float3 + UV float2，stride 20 bytes；C structure definition 以 6.9 節為準。
 - 一個不可變 VB，4 vertices，以 `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP` 和 `Draw(4,0)` 畫兩個 triangles。
 - Board Pixel Shader 直接用 UV 計算深淺棋盤格和細網格線，不建立 texture，不每格建立幾何物件。若網格線使用 screen-space derivative 做抗鋸齒，僅能在 PS 使用 `fwidth`；首版可先用固定寬度線，避免為視覺細節增加另一個 pass。
 
