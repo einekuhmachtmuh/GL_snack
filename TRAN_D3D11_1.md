@@ -413,7 +413,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 3. 設 `limit=domain-(domain%bound)`。
 4. 若 `r>=limit`，重抽；否則回傳 `r%bound`。
 
-前置條件 `bound>0`。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。Win32 host 可在 game_init 前執行 QueryPerformanceCounter，並以 `seed = (uint32_t)qpc.QuadPart ^ (uint32_t)(qpc.QuadPart >> 32) ^ (uint32_t)GetTickCount64()` 產生非密碼學 seed；這只用來初始化一次 PRNG，不是每次 spawn 的 random value。不得以 `seed % empty_count` 直接選 berry，因為這不是新的隨機抽樣，且仍可能有 modulo bias。
+前置條件 `bound>0`。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。Win32 host 可在 game_init 前執行 QueryPerformanceCounter，並以 `uint64_t qpc_bits = (uint64_t)qpc.QuadPart`，再計算 `seed = (uint32_t)qpc_bits ^ (uint32_t)(qpc_bits >> 32) ^ (uint32_t)GetTickCount64()` 產生非密碼學 seed；這只用來初始化一次 PRNG，不是每次 spawn 的 random value。不得以 `seed % empty_count` 直接選 berry，因為這不是新的隨機抽樣，且仍可能有 modulo bias。
 
 ### 5.4 每 tick 唯一更新順序
 
@@ -536,7 +536,7 @@ Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat�
 | window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
 | wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 先宣告 `App app = {0};`，呼叫 app_init/app_run/app_shutdown，回傳 exit code |
 
-Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 對每個 COM 欄位先檢查非 NULL 才呼叫對應 `*_Release` macro，接著設回 NULL；因此可處理全零 Renderer 並可重複呼叫。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
+Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 先解除 context 對 render target／shader／buffer 等資源的 binding，再對每個非 NULL COM 欄位呼叫對應 `*_Release` macro，接著設回 NULL；不對 NULL pointer 呼叫 Release。清理後可處理全零 Renderer 並可重複呼叫。`app_shutdown` 先呼叫 renderer_shutdown，再於 `hwnd!=NULL` 時 DestroyWindow、於 `window_class_atom!=0` 時 UnregisterClassW；各欄位清零，確保任一初始化步驟失敗都不會漏掉已建立的資源。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
 
 ---
 
@@ -770,7 +770,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
 
-純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)`、`ComPtr` 或 `IID_PPV_ARGS` 等 C++ 專用寫法；普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
+純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，並明確傳入 IID 與 `(void **)&typed_pointer`，例如 `ID3D11Device_QueryInterface(device, &IID_ID3D11Device1, (void **)&device1)`；不得依賴 `__uuidof`。Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)` 或使用 `ComPtr`；本專案也不採 `IID_PPV_ARGS`，統一使用顯式 IID，避免隱含編譯器／UUID helper 需求。普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
 ---
 
