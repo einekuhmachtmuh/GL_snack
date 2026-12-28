@@ -411,7 +411,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 3. 設 `limit=domain-(domain%bound)`。
 4. 若 `r>=limit`，重抽；否則回傳 `r%bound`。
 
-前置條件 `bound>0`。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。可以用 QPC 與 GetTickCount64 組合一個非密碼學 seed，但 seed 只初始化 PRNG 一次，不是每次 spawn 的 random value，也不需要 `seed % empty_count`。
+前置條件 `bound>0`。如此接受的整數數量是 bound 的整數倍，不會因直接 `r%bound` 產生 modulo bias。測試用固定 seed；互動遊戲 seed 由 host 提供。Win32 host 可在 game_init 前執行 QueryPerformanceCounter，並以 `seed = (uint32_t)qpc.QuadPart ^ (uint32_t)(qpc.QuadPart >> 32) ^ (uint32_t)GetTickCount64()` 產生非密碼學 seed；這只用來初始化一次 PRNG，不是每次 spawn 的 random value。不得以 `seed % empty_count` 直接選 berry，因為這不是新的隨機抽樣，且仍可能有 modulo bias。
 
 ### 5.4 每 tick 唯一更新順序
 
@@ -424,14 +424,15 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 5. 讀取 `target_state=game_board_get(g,next_cell)`。若 state 為 CELL_INVALID，視為 state corruption，設定 GAME_OVER 並立即返回，不修改 board/path。
 6. `will_grow = (target_state==CELL_BERRY)`。
 7. 若 target_state==CELL_SNAKE，只有 `!will_grow && next_cell==tail_cell` 才允許；其餘 GAME_OVER 並立即返回。
-8. 若不是成長，先清除舊 tail cell 的 board state。若舊 length>1，執行 `game_run_remove_tail_edge`；若舊 length==1，將 tail 暫時視為新位置。
-9. 將 next_cell 設為 CELL_SNAKE。
-10. 若舊 length==1 且不成長，設定 tail_cell=head_cell=next_cell、run_count=0、length=1。否則 append head edge 並設定 head_cell=next_cell；成長時 length++，普通移動時 length 不變。
-11. 若成長，score++；若新 length<41 且 tick_interval_ms>28，將 tick_interval_ms 減 2（原版從 102 ms 起，每次成長逐步加速，到 length=40 時為 28 ms，之後維持 28 ms）。再於 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
-12. 本 tick 的蛇身／berry 視覺資料變更完成後，只呼叫一次 game_mark_render_changed。
-13. Debug/Test 呼叫 game_validate_invariants；Release 不要求每 tick 全盤掃描。
+8. 在修改任何路徑或 board state 前保存 `old_length=snake.length`；後續特殊分支都使用 old_length，不可使用已變更的 length 作判斷。
+9. 若不是成長，先清除舊 tail cell 的 board state。若舊 length>1，執行 `game_run_remove_tail_edge`；若舊 length==1，將 tail 暫時視為新位置。
+10. 將 next_cell 設為 CELL_SNAKE。
+11. 若 old_length==1 且不成長，設定 tail_cell=head_cell=next_cell、run_count=0、length=1。否則 append head edge 並設定 head_cell=next_cell；成長時 length++，普通移動時 length 不變。
+12. 若成長，score++；若新 length<41 且 tick_interval_ms>28，將 tick_interval_ms 減 2（原版從 102 ms 起，每次成長逐步加速，到 length=40 時為 28 ms，之後維持 28 ms）。再於 board map 已更新後呼叫 game_spawn_berry。若無 EMPTY cell，設定 has_berry=0、GAME_WON。
+13. 本 tick 的蛇身／berry 視覺資料變更完成後，只呼叫一次 game_mark_render_changed。
+14. Debug/Test 呼叫 game_validate_invariants；Release 不要求每 tick 全盤掃描。
 
-注意第 8～10 步的特殊分支：length==1 的普通移動沒有「舊路徑 edge」可縮短，也不應保留舊 head→new head 的 run，因為舊 head 已被移除。
+注意第 9～11 步的特殊分支：old_length==1 的普通移動沒有「舊路徑 edge」可縮短，也不應保留舊 head→new head 的 run，因為舊 head 已被移除。
 
 ### 5.5 方向輸入
 
@@ -608,7 +609,8 @@ Instance：
 - Board plane 位於 y=0，world bounds 為 x∈[-17.5,17.5]、z∈[-13.5,13.5]；棋盤尺寸比例固定 35:27。
 - Snake/berry cube 的初始尺寸為 0.86 × 0.50 × 0.86 world units；cube center y=0.25，底面與 board plane 接觸，格與格之間保留約 0.14 unit 間距。
 - Board 使用單一 4-vertex triangle strip；頂點順序固定為 A=(-17.5,0,+13.5)、B=(+17.5,0,+13.5)、C=(-17.5,0,-13.5)、D=(+17.5,0,-13.5)，對應 UV A=(0,0)、B=(35,0)、C=(0,27)、D=(35,27)，從 +Y 方向看時第一個三角形 winding 朝 +Y。Pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
-- Camera 使用 left-handed orthographic top-down view：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)；near/far 為 0.1/50。viewport 以 letterbox 保持 board aspect 35:27，避免視窗比例改變時格子被拉伸。
+- Camera 使用 left-handed orthographic top-down view：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)；near/far 為 0.1/50；正規棋盤投影 width=38.5、height=29.7。viewport 以 letterbox 保持 board aspect 35:27，避免視窗比例改變時格子被拉伸。
+- RasterizerState 使用 solid fill、back-face culling、FrontCounterClockwise=FALSE、DepthClipEnable=TRUE；cube 各面 index winding 必須從面外側看為 clockwise，與 D3D 預設 front-face convention 一致。
 - Light 使用固定 normalized directional vector；snake 所有 cubes 同色，berry 使用紅色。第一版不加入 shadow map、texture 或 transparency。
 
 ### 7.6 Scene constant buffer
@@ -1135,6 +1137,7 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 
 23. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；JSS 官方作者說明明確列出 manuscript 與 software peer review；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
     https://www.jstatsoft.org/article/view/v008i14
+    DOI: https://doi.org/10.18637/jss.v008.i14
     JSS peer-review process: https://www.jstatsoft.org/authors
 
 24. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
