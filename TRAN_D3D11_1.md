@@ -447,16 +447,18 @@ Renderer 對 `GameState` 只透過 const pointer 讀取；讀取每節時呼叫 
 
 ### 5.2 Win32 window procedure
 
-Window procedure 只做短操作：
+Window procedure 只做短操作，不直接呼叫 renderer draw、Map/Unmap、resize 或 COM Release：
 
-- `WM_KEYDOWN/WM_KEYUP`：把按鍵轉成遊戲命令，不在此處移動蛇。
-- `WM_SIZE`：記錄新 client size，若非最小化，通知 renderer resize。
-- `WM_PAINT`：BeginPaint/EndPaint 配合一次 render 或標記需要 repaint；不可依賴下一次遊戲 tick 才恢復畫面。
-- `WM_ERASEBKGND`：D3D renderer 接管整個 client area 時可抑制多餘 GDI 背景擦除，但必須確保第一次繪製會清除 render target。
-- `WM_CLOSE`：先停止 loop、釋放 D3D resource 與 DC，再 DestroyWindow。
-- `WM_DESTROY`：PostQuitMessage；不可在此之後才嘗試使用已失效 HWND 做正常資源清理。
+- `WM_KEYDOWN/WM_KEYUP`：把按鍵轉成遊戲命令，呼叫或排入 `game_queue_direction`；不在此處移動蛇。
+- `WM_SIZE`：只記錄 pending width/height 及 minimized flag。訊息處理返回後，由 `app_run` 消耗 resize flag，再呼叫 `renderer_resize`。
+- `WM_PAINT`：只執行 `BeginPaint`/`EndPaint` 並設定 `needs_redraw`；實際 `renderer_render` 由 `app_run` 執行，不在 callback 內 draw。
+- `WM_ERASEBKGND`：D3D renderer 接管整個 client area 時可抑制多餘 GDI 背景擦除，但必須確保第一次 render 會清除 RTV。
+- `WM_CLOSE`：只設定 close-request flag／通知主迴圈結束；主迴圈退出後由 `app_shutdown` 依序關閉 renderer、釋放 HDC、DestroyWindow、UnregisterClass。
+- `WM_DESTROY`：只呼叫 `PostQuitMessage`；不得把正常 COM/HDC cleanup 延到 HWND 已銷毀之後。
 
-建議有一個明確的 `AppShutdown()`，且可重複呼叫而不重複釋放。錯誤退出路徑與正常退出路徑都走同一個 cleanup。
+`app_run` 的 loop 順序：先完整排空待處理 Win32 messages；若收到 WM_QUIT，退出 loop；處理 pending resize（非最小化才呼叫 `renderer_resize`）；讀取 QPC 並執行受 catch-up 上限約束的固定 `game_step`；最後在需要 redraw 且視窗非最小化時呼叫 `renderer_render`。等待訊息／timer 的動作放在 loop 尾端，不以空轉 `PeekMessage` 取代等待。
+
+建議有一個明確的 `app_shutdown`，且可重複呼叫而不重複釋放。錯誤退出路徑與正常退出路徑都走同一個 cleanup。
 
 ## 6. D3D11.1 裝置與 swap chain
 
@@ -1188,7 +1190,7 @@ Renderer／Win32 integration 測試：
    https://www.intel.com/content/www/us/en/products/sku/75459/intel-core-i54200u-processor-3m-cache-up-to-2-60-ghz/specifications.html
    用途：產品代號 Haswell、HD Graphics 4400、200 MHz base、1.00 GHz max dynamic、Device ID 0xA16、Max Memory Bandwidth 25.6 GB/s。Max Memory Bandwidth 是平台記憶體規格，不是 GPU 專屬實測頻寬。
 
-2. Intel Corporation, “Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family … Volume 7: 3D Media GPGPU Engine (Haswell)” (2014-01-21)。
+2. Intel Corporation, “Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family, including Intel HD Graphics, Intel Iris™ Graphics and Intel Iris Pro Graphics; Volume 7: 3D Media GPGPU Engine (Haswell)” (2014-01-21)。
    https://cdrdv2-public.intel.com/690973/intel-gfx-prm-osrc-hsw-3d-media-gpgpu-engine_0.pdf
    相關紙本頁碼：435（3D Pipeline Stages）、455 起（Vertex Fetch）、604 起（Pixel）、636 起（Pixel Backend）。用來核對 CS/VF/VS/CLIP/SF/WM/Pixel Backend 的硬體責任；不是 D3D11 programming API。
 
@@ -1282,9 +1284,46 @@ Renderer／Win32 integration 測試：
     https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-msgwaitformultipleobjectsex
     https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter
 
+25. “ID3D11Device::CreateTexture2D method”、“CreateDepthStencilView method” 及 “CreateRenderTargetView method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createdepthstencilview
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createrendertargetview
+
+26. “ID3D11Device::CreateRasterizerState method”、“CreateDepthStencilState method”、“CreateVertexShader method” 及 “CreatePixelShader method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createrasterizerstate
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createdepthstencilstate
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createvertexshader
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createpixelshader
+
+27. “ID3D11DeviceContext::VSSetShader method”、“PSSetShader method”、“VSSetConstantBuffers method” 及 “PSSetConstantBuffers method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetshader
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-pssetshader
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetconstantbuffers
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-pssetconstantbuffers
+
+28. “ID3D11DeviceContext::RSSetViewports method”、“RSSetState method”、“OMSetDepthStencilState method” 及 “UpdateSubresource method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-rssetviewports
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-rssetstate
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-omsetdepthstencilstate
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-updatesubresource
+
+29. “ID3D11DeviceContext::IASetPrimitiveTopology method” 及 “Draw method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-iasetprimitivetopology
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-draw
+
+30. “IDXGISwapChain::GetBuffer method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getbuffer
+
+31. “D3D11_USAGE enumeration” 及 “D3D11_SUBRESOURCE_DATA structure”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_subresource_data
+
+32. “ID3D11Device::GetDeviceRemovedReason method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-getdeviceremovedreason
+
 ### 15.4 專案內優化索引
 
-25. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
+33. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
     用途：作為 D3D11.1 API/capability/Map/query/synchronization 的索引，不把 solver、hosiery、compute 或材質專屬內容搬到 GL_snack。
 
