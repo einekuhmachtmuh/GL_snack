@@ -506,7 +506,6 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 - 每次成功 `game_step` 後，若 `render_revision` 改變，設定 `redraw_pending=true`。只在可見且 redraw pending 時 render；WM_PAINT、成功 resize、restore、restart 也會要求 redraw。遊戲沒有動畫，因此不為靜止畫面重複 Present。
 - 不以 WM_TIMER 的到達時間作精確 simulation clock。
 - 使用 `MsgWaitForMultipleObjectsEx`，timeout 以整數向上取整換算成毫秒，並飽和限制在 `INFINITE-1`；等待 message 或下一個 simulation tick，不可 busy-wait。
-- 暫停及恢復時都重設 `qpc_previous`，並清零 accumulator，避免暫停時間變成 catch-up ticks。
 - 只有 `status==GAME_RUNNING` 才累積並執行 simulation tick；GAME_PAUSED、GAME_OVER、GAME_WON 時不排下一個 tick，只等待 Windows messages。pause/resume/restart 時重設 `qpc_previous` 並清零 accumulator，避免暫停或終局時間變成 catch-up ticks。
 - 最小化時不 render、不 Map、不 Present；restore 後排程 redraw。
 
@@ -518,6 +517,7 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 | WM_SIZE | `wParam==SIZE_MINIMIZED` 時設 minimized；否則清 minimized、保存非零 client width/height 並設 resize_pending；不在 callback 內重建 DXGI resources |
 | WM_KEYDOWN | 方向鍵交給 game_queue_direction；Space 在非終局狀態切換 GAME_RUNNING/GAME_PAUSED；R 在 GAME_OVER/GAME_WON 時 reset |
 | WM_PAINT | BeginPaint/EndPaint；設定 `redraw_pending`；由主 loop 呼叫 renderer_render |
+| WM_ERASEBKGND | 不呼叫 GDI 填背景，直接回傳 1；swap chain render 負責清畫面，避免 GDI／D3D 背景擦除閃爍 |
 | WM_CLOSE | 設定 `close_requested=true` 並回傳 0；由主 loop 結束後統一 shutdown |
 | WM_DESTROY | PostQuitMessage |
 | WM_NCDESTROY | 清除 GWLP_USERDATA |
@@ -530,13 +530,13 @@ Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat�
 
 | 函式 | 介面 | 契約 |
 |---|---|---|
-| app_init | bool(App*, HINSTANCE, int show_cmd) | 要求 App 初始為全零狀態；RegisterClassExW、CreateWindowExW（以 lpParam 傳入 App）、取得 client rect、初始化 QPC/seed、game_init、renderer_init、ShowWindow；任一步驟失敗都走 app_shutdown |
+| app_init | bool(App*, HINSTANCE, int show_cmd) | 要求 App 初始為全零狀態；RegisterClassExW（WNDCLASSEXW.hbrBackground=NULL）、CreateWindowExW（以 lpParam 傳入 App）、取得 client rect、初始化 QPC/seed、game_init、renderer_init、ShowWindow；任一步驟失敗都走 app_shutdown |
 | app_run | int(App*) | message-aware QPC loop；執行固定 simulation ticks、處理 pending resize、只在 redraw_pending 時呼叫 renderer_render；處理 WM_QUIT/close_requested |
 | app_shutdown | void(App*) | idempotent；停止 loop、無條件呼叫可安全處理全零物件的 renderer_shutdown；僅在 hwnd!=NULL 時 DestroyWindow、僅在 window_class_atom!=0 時 UnregisterClassW，並清空欄位 |
 | window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
 | wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 先宣告 `App app = {0};`，呼叫 app_init/app_run/app_shutdown，回傳 exit code |
 
-Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 先解除 context 對 render target／shader／buffer 等資源的 binding，再對每個非 NULL COM 欄位呼叫對應 `*_Release` macro，接著設回 NULL；不對 NULL pointer 呼叫 Release。清理後可處理全零 Renderer 並可重複呼叫。`app_shutdown` 先呼叫 renderer_shutdown，再於 `hwnd!=NULL` 時 DestroyWindow、於 `window_class_atom!=0` 時 UnregisterClassW；各欄位清零，確保任一初始化步驟失敗都不會漏掉已建立的資源。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
+Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始化，`Renderer` 所有 COM pointer 初值為 NULL；`renderer_shutdown` 若 context 非 NULL，先呼叫 `ID3D11DeviceContext_ClearState(context)` 解除 pipeline 對 render target／shader／buffer 等資源的 binding，再對每個非 NULL COM 欄位呼叫對應 `*_Release` macro，接著設回 NULL；不對 NULL pointer 呼叫 Release。清理後可處理全零 Renderer 並可重複呼叫。`app_shutdown` 先呼叫 renderer_shutdown，再於 `hwnd!=NULL` 時 DestroyWindow、於 `window_class_atom!=0` 時 UnregisterClassW；各欄位清零，確保任一初始化步驟失敗都不會漏掉已建立的資源。`app_shutdown` 不依賴 `renderer_initialized` flag，避免 renderer_init 中途失敗但 flag 尚未設為 true 時漏掉已建立的 COM resources。`renderer_init` 只可對全零 Renderer 呼叫一次；失敗後由 app_shutdown 清理。
 
 ---
 
