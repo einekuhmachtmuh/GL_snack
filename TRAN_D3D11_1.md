@@ -635,7 +635,70 @@ Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 i
 
 ### 7.9 Renderer 結構與函式
 
-`Renderer` 只定義在 renderer_d3d11.h，擁有全部 D3D COM pointers：
+`renderer_d3d11.h` 中的 vertex/instance CPU ABI：
+
+```c
+typedef struct CubeVertex {
+    float position[3];
+    float normal[3];
+} CubeVertex; /* 24 bytes */
+
+typedef struct BoardVertex {
+    float position[3];
+    float uv[2];
+} BoardVertex; /* 20 bytes */
+
+typedef struct CubeInstance {
+    float center[3];
+    uint32_t kind;
+} CubeInstance; /* 16 bytes */
+```
+
+以 `_Static_assert` 驗證 sizeof(CubeVertex)==24、sizeof(BoardVertex)==20、sizeof(CubeInstance)==16、offsetof(CubeInstance,kind)==12。GPU input layout 不直接使用 Cell、Direction 或 C enum。
+
+`Renderer` 只定義在 renderer_d3d11.h，擁有全部 D3D COM pointers。欄位規格如下；實作者依這份欄位清單手寫，不增加通用 resource manager：
+
+```c
+typedef struct Renderer {
+    ID3D11Device *device;
+    ID3D11Device1 *device1;
+    ID3D11DeviceContext *context;
+    ID3D11DeviceContext1 *context1;
+    IDXGISwapChain1 *swap_chain;
+
+    ID3D11RenderTargetView *rtv;
+    ID3D11Texture2D *depth_texture;
+    ID3D11DepthStencilView *dsv;
+
+    ID3D11Buffer *cube_vb;
+    ID3D11Buffer *cube_ib;
+    ID3D11Buffer *board_vb;
+    ID3D11Buffer *instance_vb;
+    ID3D11Buffer *scene_cb;
+
+    ID3D11VertexShader *board_vs;
+    ID3D11PixelShader *board_ps;
+    ID3D11VertexShader *cube_vs;
+    ID3D11PixelShader *cube_ps;
+    ID3D11InputLayout *board_layout;
+    ID3D11InputLayout *cube_layout;
+    ID3D11RasterizerState *rasterizer_state;
+    ID3D11DepthStencilState *depth_state;
+
+    CubeInstance cpu_instances[BOARD_CELLS];
+    UINT instance_count;
+    UINT width;
+    UINT height;
+    D3D11_VIEWPORT viewport;
+    D3D_FEATURE_LEVEL feature_level;
+    uint64_t uploaded_render_revision;
+    bool upload_valid;
+} Renderer;
+```
+
+若需要記錄 adapter description，使用初始化時取得的 IDXGIAdapter::GetDesc 結果寫入 log；除非後續功能真的需要，不必把完整 DXGI_ADAPTER_DESC 當成 Renderer 永久欄位。
+
+Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。App 不直接操作 COM pointers。
 
 - ID3D11Device、ID3D11DeviceContext。
 - ID3D11Device1、ID3D11DeviceContext1（可選）。
@@ -663,6 +726,13 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_build_instances | private bool(Renderer*, const GameState*) | 展開路徑、填滿 staging array；不修改 GameState |
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
+| renderer_create_device | private HRESULT(Renderer*, bool require_11_1) | 建立 hardware device，檢查 feature level，QueryInterface 11.1 interfaces，記錄 adapter |
+| renderer_create_swap_chain | private HRESULT(Renderer*, HWND) | 建立 HWND flip-model swap chain |
+| renderer_create_size_resources | private HRESULT(Renderer*, UINT, UINT) | 建立 back-buffer RTV、depth texture/DSV、viewport |
+| renderer_create_geometry | private HRESULT(Renderer*) | 建立 immutable board/cube VB/IB 與 dynamic instance VB |
+| renderer_create_pipeline | private HRESULT(Renderer*) | D3DCompile、Create*Shader、CreateInputLayout、固定 states、Scene CB |
+| renderer_build_instances | private bool(Renderer*, const GameState*) | 展開蛇節與 berry 到 CPU staging；不得修改 GameState |
+| renderer_upload_instances | private HRESULT(Renderer*) | 只在 revision changed/upload invalid 時 WRITE_DISCARD Map/copy/Unmap |
 
 C source 使用一致的 COM 呼叫方式。若採 COBJMACROS，必須在 include Windows/D3D headers 前 define，並使用對應宏；不得把 C++ 的 `context->Map(...)` 寫法直接放入 C source。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
@@ -800,6 +870,20 @@ GL_snack/
 ```c
 typedef struct Vec3 { float x, y, z; } Vec3;
 typedef struct Mat4 { float m[16]; } Mat4;
+```
+
+函式介面固定如下：
+
+```c
+Vec3 math3d_add(Vec3 a, Vec3 b);
+Vec3 math3d_sub(Vec3 a, Vec3 b);
+float math3d_dot(Vec3 a, Vec3 b);
+Vec3 math3d_cross(Vec3 a, Vec3 b);
+bool math3d_normalize(Vec3 v, Vec3 *out);
+Mat4 math3d_identity(void);
+Mat4 math3d_mul(Mat4 a, Mat4 b);
+bool math3d_look_at_lh(Vec3 eye, Vec3 target, Vec3 up, Mat4 *out);
+bool math3d_ortho_lh(float width, float height, float near_z, float far_z, Mat4 *out);
 ```
 
 - row-major storage。
@@ -1034,7 +1118,10 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 
 ### 14.4 本專案的 D3D11.1 optimization index
 
-23. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
+23. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
+    https://www.jstatsoft.org/article/view/v008i14
+
+24. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
     用途：查核 D3D11.1 capability、Map/NO_OVERWRITE、timestamp query、synchronization 的 API 邊界。只採用與 GL_snack workload 相符的原則；不移植 Silk 專屬 solver、hosiery、compute 或材質流程。
 
