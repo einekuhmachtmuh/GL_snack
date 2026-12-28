@@ -53,7 +53,7 @@ C bit-field 的 allocation unit、bit ordering、alignment 等並非可由程式
 
 原始 `snake.c` 是單一 Win32/OpenGL translation unit，混合 HWND、WGL、繪圖、timer、蛇身鏈結、berry、碰撞和輸入。蛇身原先使用固定陣列 `node snake[200]`，節點透過 `next/pre` 指標串接；它不是 heap linked list，但容量 200 沒有對應棋盤上限的證明。
 
-原始遊戲棋盤是 35 × 27。蛇頭、蛇身和 berry 使用整數格點，繪圖再轉成 normalized coordinates。重寫保留格點規則，將呈現改為 3D，不將 3D mesh 或 depth buffer 用作碰撞資料。
+原始遊戲棋盤是 35 × 27。蛇頭、蛇身和 berry 使用整數格點，繪圖再轉成 normalized coordinates。重寫保留格點規則，將呈現改為 3D，不將 3D mesh 或 depth buffer 用作碰撞資料。`README.md` 目前仍描述這個既有 OpenGL 版本及其 `-O3 -ffast-math` build flags；在 D3D11.1 重寫尚未實作前，README 和 `snake.c` 都維持現況。README 的舊 flags 不適用於本文件的 C11/D3D11.1 target；實際遷移程式時再同步更新 README/Makefile。
 
 ### 2.2 原始碰撞邏輯的問題
 
@@ -770,7 +770,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
 
-純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，並明確傳入 IID 與 `(void **)&typed_pointer`，例如 `ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device)`；不得依賴 `__uuidof`。Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)` 或使用 `ComPtr`；本專案也不採 `IID_PPV_ARGS`，統一使用顯式 IID，避免隱含編譯器／UUID helper 需求。普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
+純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，並明確傳入 IID 與 `(void **)&typed_pointer`，例如 `ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device)`；接著使用 `IDXGIDevice_GetAdapter(dxgi_device, &adapter)`、`IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory)`。`ID3D11Device_CheckFeatureSupport(device, ...)`、所有 `ID3D11DeviceContext` methods、`IDXGISwapChain1_ResizeBuffers/Present` 也必須使用各自 interface 的 `COBJMACROS`，第一個參數傳入 interface pointer；不得依賴 `__uuidof`。Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)` 或使用 `ComPtr`；本專案也不採 `IID_PPV_ARGS`，統一使用顯式 IID，避免隱含編譯器／UUID helper 需求。7.3/7.8 的 API 呼叫名稱是 D3D method 名稱；手寫 C 時須轉為 `ID3D11DeviceContext_OMSetRenderTargets(context, ...)`、`ID3D11DeviceContext_DrawIndexedInstanced(context, ...)`、`IDXGISwapChain1_Present(swap_chain, 1, 0)` 等宏形式，不可寫成 C++ member-call。普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
 ---
 
