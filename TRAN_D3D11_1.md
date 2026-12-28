@@ -232,8 +232,11 @@ GL_snack/
 | `game_validate_invariants` | Test/Debug | `bool (const GameState *g)` | 全量核對 ring buffer、occupancy、相鄰性、berry 與長度；Release 不必每 tick 呼叫 |
 | `game_cell_in_bounds` | Private | `bool (Cell c)` | 檢查 0≤x<35、0≤z<27 |
 | `game_cell_index` | Private | `uint16_t (Cell c)` | 僅對已驗證格點回傳 z*35+x |
-| `game_occupancy_test` | Private | `bool (const GameState *g, Cell c)` | 對已驗證 Cell 回傳 bit 狀態，不修改 g |\n| `game_occupancy_set` | Private | `void (GameState *g, Cell c)` | 設定對應 bit；只在 c 已通過 bounds check 後呼叫 |\n| `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
-| `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |\n| `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
+| `game_occupancy_test` | Private | `bool (const GameState *g, Cell c)` | 對已驗證 Cell 回傳 bit 狀態，不修改 g |
+| `game_occupancy_set` | Private | `void (GameState *g, Cell c)` | 設定對應 bit；只在 c 已通過 bounds check 後呼叫 |
+| `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
+| `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |
+| `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON` |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
 | `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
@@ -246,10 +249,16 @@ GL_snack/
 | `renderer_create_geometry` | Private | `HRESULT (Renderer *r)` | 建立不可變 board/cube VB/IB 及固定容量 dynamic instance VB |
 | `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 按 head→tail 順序寫 CPU instance array；不得變更 GameState |
 | `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 每次 render 最多一次 WRITE_DISCARD Map、連續 copy、Unmap |
-| `app_init` | Public to WinMain | `bool (App *a, HINSTANCE instance, int show_cmd)` | 註冊 class、建立 HWND、初始化 Game/Renderer；失敗時呼叫 app_shutdown |\n| `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |\n| `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
+| `app_init` | Public to WinMain | `bool (App *a, HINSTANCE instance, int show_cmd)` | 註冊 class、建立 HWND、初始化 Game/Renderer；失敗時呼叫 app_shutdown |
+| `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |
+| `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
 | `window_proc` | Private callback | Win32 WndProc signature | 只處理訊息、更新 flags、轉交方向命令；不在 callback 中執行 game_step 或 GPU draw |
 
-Public 函式的前置條件、後置條件與失敗路徑，必須在 header 註解及測試中一致。Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
+Public 函式的前置條件、後置條件與失敗路徑，必須在 header 註解及測試中一致。
+
+`App` 僅定義於 `main_win32.c`，不放入 `game.h` 或 `renderer_d3d11.h`。至少保存：`HINSTANCE`、`HWND`、`HDC`、window-class registered flag、`GameState`、`Renderer`、QPC frequency/last counter/accumulator、running/minimized/renderer-initialized flags，以及退出碼。App 不擁有 Renderer 內部 COM pointer；它只呼叫 Renderer 公開介面。Renderer 不擁有 HWND/HDC；只在 init 收到 HWND 並在 swap chain 建立時使用。
+
+Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
 
 ## 4. 遊戲核心重寫規格
 
@@ -305,6 +314,13 @@ occupancy bitset 的設置／清除／測試都包成三個小函式，例如 `o
 建議至少有：
 
 ```c
+typedef enum Direction {
+    DIR_UP,
+    DIR_RIGHT,
+    DIR_DOWN,
+    DIR_LEFT
+} Direction;
+
 typedef enum GameStatus {
     GAME_RUNNING,
     GAME_PAUSED,
@@ -589,8 +605,8 @@ Device 與 DXGI 建立：
 
 固定 geometry 與 pipeline 建立：
 
-1. `ID3D11Device::CreateBuffer` 建立 cube VB/IB、board VB、instance VB、scene constant buffer。Static VB/IB 用 IMMUTABLE；instance VB 用 DYNAMIC + CPU_ACCESS_WRITE；scene CB 用 DEFAULT。
-2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `CreateVertexShader`、`CreatePixelShader`。`D3DCompile` 的 code blob 僅需保留至 Create*Shader 與 CreateInputLayout 完成，之後 Release。
+1. `ID3D11Device::CreateBuffer` 建立 cube VB/IB、board VB、instance VB、scene constant buffer。Static VB/IB 用 IMMUTABLE，建立時必須提供完整且有效的 `D3D11_SUBRESOURCE_DATA`；instance VB 用 DYNAMIC + CPU_ACCESS_WRITE；scene CB 用 DEFAULT。IMMUTABLE resource 建立後不得 Map 或 UpdateSubresource。
+2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `ID3D11Device::CreateVertexShader`、`ID3D11Device::CreatePixelShader`。`D3DCompile` 的 code blob 僅需保留至 shader objects 與 `CreateInputLayout` 完成，之後 Release。
 
 固定 shader entry points 與介面名稱：
 
@@ -600,9 +616,9 @@ Device 與 DXGI 建立：
 - 所有 PS 都不使用 texture sampler；首版不建立 SRV、SamplerState、BlendState 或 shader resource texture。
 
 
-3. `CreateInputLayout` 分別建立 board layout 和 cube layout；signature 必須與各自 VS bytecode 相符。 Board layout 的 POSITION0 為 `DXGI_FORMAT_R32G32B32_FLOAT` offset 0，TEXCOORD0 為 `DXGI_FORMAT_R32G32_FLOAT` offset 12，slot 0 stride 20；cube layout 採 7.3 表格的兩個 slot。
-4. `CreateRasterizerState` 建立 back-face culling、solid fill、depth clip enabled 狀態；`CreateDepthStencilState` 設 depth enable/write、比較函式 LESS 或 LESS_EQUAL。第一版全部 opaque，不建立 BlendState、不開 alpha blending。
-5. `CreateTexture2D` 建立 depth texture；`CreateDepthStencilView` 建立 DSV；swap chain `GetBuffer(0)` 後用 `CreateRenderTargetView` 建立 RTV。
+3. `CreateInputLayout` 分別建立 board layout 和 cube layout；signature 必須與各自 VS bytecode 相符。Board layout 的 POSITION0 為 `DXGI_FORMAT_R32G32B32_FLOAT` offset 0，TEXCOORD0 為 `DXGI_FORMAT_R32G32_FLOAT` offset 12，slot 0 stride 20；cube layout 採 7.3 表格的兩個 slot。
+4. `ID3D11Device::CreateRasterizerState` 建立 back-face culling、solid fill、depth clip enabled 狀態；`ID3D11Device::CreateDepthStencilState` 設 depth enable/write、比較函式 LESS 或 LESS_EQUAL。第一版全部 opaque，不建立 BlendState、不開 alpha blending。
+5. `ID3D11Device::CreateTexture2D` 建立 depth texture；`ID3D11Device::CreateDepthStencilView` 建立 DSV；swap chain `GetBuffer(0)` 後用 `ID3D11Device::CreateRenderTargetView` 建立 RTV。
 6. Scene CB 先由 `UpdateSubresource` 寫入 camera/light/color constants；只有 camera、projection 或視覺參數改變時才更新，不逐 instance 更新 constant buffer。
 
 每一個有效 render frame 的唯一順序：
@@ -611,10 +627,10 @@ Device 與 DXGI 建立：
 2. `renderer_build_instances` 依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
 3. `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`；只 copy `instanceCount * sizeof(CubeInstance)` bytes；`Unmap`。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
 4. `OMSetRenderTargets(1,&RTV,DSV)`；`RSSetViewports(1,&viewport)`；`ClearRenderTargetView` 清 color；`ClearDepthStencilView` 清 depth（及需要時 stencil）。
-5. Board pass：設定 board InputLayout、board VB、TRIANGLESTRIP、BoardVS/BoardPS、scene CB；呼叫 `Draw(4,0)`。
-6. Cube pass：`IASetInputLayout(cubeLayout)`；`IASetVertexBuffers(0,2,{cubeVB,instanceVB},{24,16},{0,0})`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；設定 cube VS/PS、VS/PS constant buffer、RasterizerState、DepthStencilState。
+5. Board pass：`IASetInputLayout(boardLayout)`、`IASetVertexBuffers(0,1,&boardVB,&boardStride,&boardOffset)`、`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)`、`VSSetShader(boardVS)`、`PSSetShader(boardPS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；呼叫 `Draw(4,0)`。
+6. Cube pass：`IASetInputLayout(cubeLayout)`；`IASetVertexBuffers(0,2,{cubeVB,instanceVB},{24,16},{0,0})`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；`VSSetShader(cubeVS)`、`PSSetShader(cubePS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`。
 7. 呼叫 `DrawIndexedInstanced(36, instanceCount, 0, 0, 0)`；同一個 cube mesh 被每筆 instance data 重複使用。
-8. 呼叫 `IDXGISwapChain::Present(1,0)`。檢查 device removed/reset 等錯誤；不要在每幀額外呼叫 `Flush`。
+8. 呼叫 `IDXGISwapChain::Present(1,0)`。若回傳 `DXGI_ERROR_DEVICE_REMOVED` 或 `DXGI_ERROR_DEVICE_RESET`，立即保存 Present HRESULT，並呼叫 `ID3D11Device::GetDeviceRemovedReason` 取得診斷原因；不要在每幀額外呼叫 `Flush`。
 9. Flip-model Present 後，下一幀開始前重新綁定當前 back-buffer RTV；不要假設 OM binding 仍指向相同 back buffer。
 
 每幀固定只有 Board 一次 draw + Cube 一次 instanced draw。除 shader/resource 初始化、resize、Debug 診斷和 profiling 外，正常 render path 不產生其他 resource、query 或 COM object。
