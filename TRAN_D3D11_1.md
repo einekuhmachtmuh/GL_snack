@@ -225,7 +225,8 @@ GL_snack/
 
 | 函式 | 可見性 | 參數／回傳 | 唯一責任及不變量 |
 |---|---|---|---|
-| `game_init` | Public | `void (GameState *g, uint32_t seed)` | 完整初始化所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；設定 `render_revision=1`；不得配置 heap |
+| `game_init` | Public | `void (GameState *g, uint32_t seed)` | 僅對未初始化的 GameState 使用；設定所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；設定 `render_revision=1`；不得配置 heap |
+| `game_reset` | Public | `void (GameState *g, uint32_t seed)` | 只對已初始化 GameState 使用；重設全部遊戲欄位但保留版本序列，最後遞增 render_revision 一次，使 Renderer 必定重新上傳新的初始 instance list |
 | `game_queue_direction` | Public | `bool (GameState *g, Direction d)` | 驗證 enum、反方向限制及單一 pending slot；成功只記錄輸入，不移動蛇 |
 | `game_step` | Public | `void (GameState *g)` | 一次且僅一次 simulation tick；依 4.3 的固定順序完成或拒絕移動 |
 | `game_snake_cell_at` | Public | `bool (const GameState *g, uint16_t from_head, Cell *out)` | 以 0 表示 head、length-1 表示 tail；越界回傳 false，不修改 state |
@@ -237,11 +238,11 @@ GL_snack/
 | `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
 | `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |
 | `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
-| `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_step 在成功改變 instance list 後呼叫；game_init 直接設定為 1 |
+| `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_step 或 game_reset 在完成 instance-list 變更後呼叫；game_init 直接設定為 1 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON`；不自行遞增 render_revision，由完成本 tick 的 caller 統一遞增 |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
 | `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
-| `renderer_render` | Public | `HRESULT (Renderer *r, const GameState *g)` | 將唯讀 GameState 轉成 CPU instance stream、upload、draw、Present |
+| `renderer_render` | Public | `HRESULT (Renderer *r, const GameState *g)` | revision 改變時重建／upload CPU instance stream；每個有效 frame 均 draw、Present |
 | `renderer_shutdown` | Public | `void (Renderer *r)` | 可重複呼叫；解除 context references，按 owner 關係 Release 所有 COM object，指標清 NULL |
 | `renderer_create_device` | Private | `HRESULT (Renderer *r, bool require_11_1)` | 建立 hardware device 並記錄實際 feature level/adapter；依 6.2 僅在 E_INVALIDARG 情況重試 |
 | `renderer_create_swap_chain` | Private | `HRESULT (Renderer *r, HWND hwnd)` | 建立 HWND flip-model swap chain |
@@ -249,7 +250,7 @@ GL_snack/
 | `renderer_create_pipeline` | Private | `HRESULT (Renderer *r)` | 建立 shaders、input layouts、rasterizer/depth states 及 constant buffer |
 | `renderer_create_geometry` | Private | `HRESULT (Renderer *r)` | 建立不可變 board/cube VB/IB 及固定容量 dynamic instance VB |
 | `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 僅在 render_revision 變更或 upload invalid 時，按 head→tail 順序重建 CPU instance array；不得變更 GameState |
-| `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 僅在 instance-list 版本變更時 WRITE_DISCARD Map、連續 copy、Unmap；成功後記錄 uploaded_render_revision |
+| `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 僅在版本變更或 upload invalid 時 WRITE_DISCARD Map、連續 copy、Unmap；成功後記錄 uploaded_render_revision；不需要更新時不呼叫 |
 | `app_init` | Public to WinMain | `bool (App *a, HINSTANCE instance, int show_cmd)` | 註冊 class、建立 HWND、初始化 Game/Renderer；失敗時呼叫 app_shutdown |
 | `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |
 | `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
@@ -347,7 +348,7 @@ typedef struct GameState {
 
 這是概念結構；實作時可調整欄位寬度，但所有欄位必須有明確初始化。
 
-`render_revision` 是 instance list 的版本號，初始化為非零值 1。只有蛇節位置／長度或 berry 的存在／位置改變時才遞增；單純改方向 pending、暫停狀態或 tick counter 不遞增。每個成功提交的移動 tick 最多遞增一次，並涵蓋該 tick 內的 berry 更新。若日後新增會改變畫面內容的 GAME_OVER/GAME_WON overlay，該視覺狀態變更也必須遞增。Renderer 只比較版本號，不讀取或修改此欄位。使用 uint64_t；0 保留為「未初始化」標記，遞增溢位後跳過 0。
+`render_revision` 是 instance list 的版本號，初次 game_init 設為非零值 1；game_reset 不歸零，而是重設蛇身／berry 後遞增既有版本。只有蛇節位置／長度或 berry 的存在／位置改變時才遞增；單純改方向 pending、暫停狀態或 tick counter 不遞增。每個成功提交的移動 tick 最多遞增一次，並涵蓋該 tick 內的 berry 更新。若日後新增會改變畫面內容的 GAME_OVER/GAME_WON overlay，該視覺狀態變更也必須遞增。Renderer 只比較版本號，不讀取或修改此欄位。使用 uint64_t；0 保留為「未初始化」標記，遞增溢位後跳過 0。
 
 若隨機數 seed 需要重現測試，請把 PRNG state 放在 GameState 內，使用簡單、明確、固定寬度的 PRNG；不要讓測試依賴 C runtime 的全域 `rand()` 狀態。
 
@@ -402,7 +403,7 @@ typedef struct GameState {
 - 一個移動 tick 最多使用一個轉向。
 - 多次 key event 不得在同一個 tick 導致連續兩次轉向。
 - 暫停、GAME_OVER、GAME_WON 時，方向輸入不得改變蛇身。
-- restart 必須重新初始化 direction、pending direction、status、score、length、occupancy、berry 及計時資料。
+- restart 必須呼叫 `game_reset`，重新初始化 direction、pending direction、status、score、length、occupancy、berry 及計時資料；不可對既有 GameState 再呼叫 `game_init`，以免 render_revision 重設並與 Renderer 已上傳版本相同。
 
 不要再使用 `dir_x/dir_y` 的 0/1/2 位元編碼。
 
@@ -456,7 +457,7 @@ Renderer 對 `GameState` 只透過 const pointer 讀取；讀取每節時呼叫 
 
 Window procedure 只做短操作，不直接呼叫 renderer draw、Map/Unmap、resize 或 COM Release：
 
-- `WM_KEYDOWN/WM_KEYUP`：把按鍵轉成遊戲命令，呼叫或排入 `game_queue_direction`；不在此處移動蛇。
+- `WM_KEYDOWN/WM_KEYUP`：把按鍵轉成遊戲命令，呼叫或排入 `game_queue_direction`；不在此處移動蛇。Restart key 只設置 restart-request flag，由 `app_run` 在 callback 返回後呼叫 `game_reset`。
 - `WM_SIZE`：只記錄 pending width/height 及 minimized flag。訊息處理返回後，由 `app_run` 消耗 resize flag，再呼叫 `renderer_resize`。
 - `WM_PAINT`：只執行 `BeginPaint`/`EndPaint` 並設定 `needs_redraw`；實際 `renderer_render` 由 `app_run` 執行，不在 callback 內 draw。
 - `WM_ERASEBKGND`：D3D renderer 接管整個 client area 時可抑制多餘 GDI 背景擦除，但必須確保第一次 render 會清除 RTV。
@@ -631,6 +632,10 @@ Device 與 DXGI 建立：
 6. Scene CB 先由 `UpdateSubresource` 寫入 camera/light/color constants；只有 camera、projection 或視覺參數改變時才更新，不逐 instance 更新 constant buffer。
 
 每一個有效 render frame 的唯一順序：
+
+`renderer_render` 必須保留 `instance_count` 與已上傳 revision。GameState revision 相同且 upload-valid 時，保留 GPU buffer 原有內容；revision 不同或 invalid 時先重建 CPU staging data，完成 Map/Unmap 後才更新 uploaded revision。`renderer_resize` 不改變 instance list，故不使 revision invalid；device/resource recreation 則必須 invalid。
+
+
 
 1. Host 先將本幀應執行的固定 simulation ticks 完成；renderer 收到 const GameState。
 2. 若 `render_revision != uploaded_render_revision` 或 upload-valid flag 為 false，呼叫 `renderer_build_instances`，依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
@@ -1133,6 +1138,7 @@ Renderer／Win32 integration 測試：
 - 連續多個 render frame 沒有 simulation/berry 變更時，`render_revision` 不變、instance buffer Map 次數必須為 0；蛇／berry instance list 變更後，下一次 render 只 Map/Unmap 一次；同版本後續 frame 不重複上傳。
 - renderer init/device recreation 後，即使 GameState revision 不變，upload-valid flag 必須為 false，第一次 render 必須完整重新上傳。
 - renderer resize 不重建 instance VB，也不使 uploaded revision 失效；只重建 size-dependent resources。
+- `game_reset` 從 revision N 重開後必須得到不同的非零 revision，不能回到 1；Renderer 必須因此重新 upload，即使 reset 的初始蛇身座標與先前某一局曾經相同。
 
 ### 12.1 ABI 與 GPU integration 測試
 
