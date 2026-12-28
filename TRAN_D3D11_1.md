@@ -225,11 +225,11 @@ GL_snack/
 
 | 函式 | 可見性 | 參數／回傳 | 唯一責任及不變量 |
 |---|---|---|---|
-| `game_init` | Public | `void (GameState *g, uint32_t seed)` | 完整初始化所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；不得配置 heap |
+| `game_init` | Public | `void (GameState *g, uint32_t seed)` | 完整初始化所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；設定 `render_revision=1`；不得配置 heap |
 | `game_queue_direction` | Public | `bool (GameState *g, Direction d)` | 驗證 enum、反方向限制及單一 pending slot；成功只記錄輸入，不移動蛇 |
 | `game_step` | Public | `void (GameState *g)` | 一次且僅一次 simulation tick；依 4.3 的固定順序完成或拒絕移動 |
 | `game_snake_cell_at` | Public | `bool (const GameState *g, uint16_t from_head, Cell *out)` | 以 0 表示 head、length-1 表示 tail；越界回傳 false，不修改 state |
-| `game_validate_invariants` | Test/Debug | `bool (const GameState *g)` | 全量核對 ring buffer、occupancy、相鄰性、berry 與長度；Release 不必每 tick 呼叫 |
+| `game_validate_invariants` | Test/Debug | `bool (const GameState *g)` | 全量核對 ring buffer、occupancy、相鄰性、berry、長度及 render_revision 非零；Release 不必每 tick 呼叫 |
 | `game_cell_in_bounds` | Private | `bool (Cell c)` | 檢查 0≤x<35、0≤z<27 |
 | `game_cell_index` | Private | `uint16_t (Cell c)` | 僅對已驗證格點回傳 z*35+x |
 | `game_occupancy_test` | Private | `bool (const GameState *g, Cell c)` | 對已驗證 Cell 回傳 bit 狀態，不修改 g |
@@ -237,7 +237,8 @@ GL_snack/
 | `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
 | `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |
 | `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
-| `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON` |
+| `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_init／完成 instance-list 變更的 game_step 呼叫 |
+| `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON`；不自行遞增 render_revision，由完成本 tick 的 caller 統一遞增 |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
 | `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
 | `renderer_render` | Public | `HRESULT (Renderer *r, const GameState *g)` | 將唯讀 GameState 轉成 CPU instance stream、upload、draw、Present |
@@ -247,8 +248,8 @@ GL_snack/
 | `renderer_create_size_resources` | Private | `HRESULT (Renderer *r, UINT width, UINT height)` | 建立 RTV、depth texture、DSV 及 viewport |
 | `renderer_create_pipeline` | Private | `HRESULT (Renderer *r)` | 建立 shaders、input layouts、rasterizer/depth states 及 constant buffer |
 | `renderer_create_geometry` | Private | `HRESULT (Renderer *r)` | 建立不可變 board/cube VB/IB 及固定容量 dynamic instance VB |
-| `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 按 head→tail 順序寫 CPU instance array；不得變更 GameState |
-| `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 每次 render 最多一次 WRITE_DISCARD Map、連續 copy、Unmap |
+| `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 僅在 render_revision 變更或 upload invalid 時，按 head→tail 順序重建 CPU instance array；不得變更 GameState |
+| `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 僅在 instance-list 版本變更時 WRITE_DISCARD Map、連續 copy、Unmap；成功後記錄 uploaded_render_revision |
 | `app_init` | Public to WinMain | `bool (App *a, HINSTANCE instance, int show_cmd)` | 註冊 class、建立 HWND、初始化 Game/Renderer；失敗時呼叫 app_shutdown |
 | `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |
 | `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
@@ -339,11 +340,16 @@ typedef struct GameState {
     uint32_t score;
     uint32_t tick_ms;
     uint32_t rng_state;
+    uint64_t render_revision;
     uint8_t has_berry;
 } GameState;
 ```
 
-這是概念結構；實作時可調整欄位寬度，但所有欄位必須有明確初始化。若隨機數 seed 需要重現測試，請把 PRNG state 放在 GameState 內，使用簡單、明確、固定寬度的 PRNG；不要讓測試依賴 C runtime 的全域 `rand()` 狀態。
+這是概念結構；實作時可調整欄位寬度，但所有欄位必須有明確初始化。
+
+`render_revision` 是 instance list 的版本號，初始化為非零值 1。只有蛇節位置／長度或 berry 的存在／位置改變時才遞增；單純改方向 pending、暫停狀態或 tick counter 不遞增。每個成功提交的移動 tick 最多遞增一次，並涵蓋該 tick 內的 berry 更新。若日後新增會改變畫面內容的 GAME_OVER/GAME_WON overlay，該視覺狀態變更也必須遞增。Renderer 只比較版本號，不讀取或修改此欄位。使用 uint64_t；0 保留為「未初始化」標記，遞增溢位後跳過 0。
+
+若隨機數 seed 需要重現測試，請把 PRNG state 放在 GameState 內，使用簡單、明確、固定寬度的 PRNG；不要讓測試依賴 C runtime 的全域 `rand()` 狀態。
 
 ### 4.3 每個 tick 的唯一更新順序
 
@@ -544,18 +550,18 @@ D3D11.1 文件已建議 HWND desktop app 使用 `CreateSwapChainForHwnd` 一類�
 |---|---|---|
 | Cube vertex/index buffer | IMMUTABLE / 無 | 初始化建立一次；每幀不更新 |
 | Board/grid geometry | IMMUTABLE / 無 | 靜態幾何一次提交；不逐格建立 resource |
-| Instance buffer | DYNAMIC / CPU_ACCESS_WRITE | 固定容量 945；每幀至多 Map 一次、WRITE_DISCARD、寫完整 instance stream、Unmap 一次 |
+| Instance buffer | DYNAMIC / CPU_ACCESS_WRITE | 固定容量 945；只在 instance-list `render_revision` 改變時 Map 一次、WRITE_DISCARD、寫完整 stream、Unmap 一次 |
 | Camera/scene constant buffer | DEFAULT 或 DYNAMIC | 只在 camera、resize 或場景常數變動時更新；以量測比較 UpdateSubresource 與 WRITE_DISCARD |
 | Back buffer | Swap chain 管理 | resize 時重建 view |
 | Depth texture/DSV | DEFAULT / 無 | resize 時重建；不作 CPU readback |
 
 Instance stream 的主要路徑：
 
-1. 從 GameState ring buffer 順序輸出蛇節，再附加 berry（若存在）。
+1. 僅在 `render_revision` 改變或 upload-valid flag 為 false 時，從 GameState ring buffer 順序輸出蛇節，再附加 berry（若存在）。
 2. instance count = snake.length + (has_berry ? 1 : 0)，必須 <= BOARD_CELLS。
-3. 驗證 count 後 Map dynamic instance buffer，以 D3D11_MAP_WRITE_DISCARD 一次寫入所有有效 instances，Unmap 後才提交 draw。
-4. Map 期間不呼叫 Draw、Present、GetData 或其他 GPU command。
-5. Map 失敗或 count 越界時，不得使用未初始化或上一幀的部分資料繼續繪製。
+3. 需要更新時以 D3D11_MAP_WRITE_DISCARD 一次 Map，寫完整有效 instance list 後 Unmap；版本相同時不執行 Map/Unmap，直接重用 instance VB 原有資料。
+4. Map 期間不呼叫 Draw、Present、GetData 或其他 immediate-context command。
+5. 只有 build/Map/copy/Unmap 全部成功後才更新 uploaded revision；Map 失敗或 count 越界時，不得以舊版資料代表新 GameState 繼續繪製。
 
 WRITE_DISCARD 使舊內容可視為 undefined；runtime/driver 可以透過 resource renaming 避免覆寫 GPU 尚在使用的舊資料，但應用程式不可依賴特定 renaming 實作，也不可宣稱每次 Map 都零等待。對本遊戲，一次 discard 寫完所有 instances 比自行管理多段 append ring 更容易驗證，亦避免不必要的 query/fence 回收邏輯。
 
@@ -626,8 +632,8 @@ Device 與 DXGI 建立：
 每一個有效 render frame 的唯一順序：
 
 1. Host 先將本幀應執行的固定 simulation ticks 完成；renderer 收到 const GameState。
-2. `renderer_build_instances` 依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
-3. `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`；只 copy `instanceCount * sizeof(CubeInstance)` bytes；`Unmap`。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
+2. 若 `render_revision != uploaded_render_revision` 或 upload-valid flag 為 false，呼叫 `renderer_build_instances`，依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
+3. 只有在步驟 2 需要更新時，才呼叫 `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`，copy `instanceCount * sizeof(CubeInstance)` bytes，再 `Unmap`；成功後更新 uploaded revision。版本相同時不執行 Map/Unmap，直接使用 instance VB 原有內容。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
 4. `OMSetRenderTargets(1,&RTV,DSV)`；`RSSetViewports(1,&viewport)`；`ClearRenderTargetView` 清 color；`ClearDepthStencilView` 清 depth（及需要時 stencil）。
 5. Board pass：`IASetInputLayout(boardLayout)`、`IASetVertexBuffers(0,1,&boardVB,&boardStride,&boardOffset)`、`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)`、`VSSetShader(boardVS)`、`PSSetShader(boardPS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`、`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`；呼叫 `Draw(4,0)`。Board/Cube 兩個 pass 都必須明確設定所需的 pipeline state，不得依賴上一幀殘留的 context state。
 6. Cube pass：`IASetInputLayout(cubeLayout)`；準備 `ID3D11Buffer *vertexBuffers[2]={cubeVB,instanceVB}`、`UINT strides[2]={24,16}`、`UINT offsets[2]={0,0}`，再呼叫 `IASetVertexBuffers(0,2,vertexBuffers,strides,offsets)`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；`VSSetShader(cubeVS)`、`PSSetShader(cubePS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`。
@@ -665,11 +671,12 @@ typedef struct SceneConstants {
 | DXGI | `IDXGIDevice*`、`IDXGIAdapter*`、`IDXGIFactory2*`、`IDXGISwapChain1*` | renderer init 至 shutdown |
 | size resources | RTV、depth texture、DSV | resize 時整組 release/recreate |
 | immutable geometry | board VB、cube VB/IB | 建立一次 |
-| dynamic instance | instance VB，capacity 945 × 16 = 15,120 bytes | 建立一次；每個 render frame 更新 |
+| dynamic instance | instance VB，capacity 945 × 16 = 15,120 bytes | 建立一次；僅在 GameState instance-list revision 改變時更新 |
 | shaders/layouts | board/cube VS/PS、board/cube InputLayout | 建立一次 |
 | fixed state | rasterizer、depth-stencil state | 建立一次 |
 | constants | scene CB，144 bytes | 建立一次；camera/lighting 變動時 UpdateSubresource |
 | CPU staging | `CubeInstance cpu_instances[945]`、instance_count | Renderer 內固定容量，不配置 heap |
+| upload revision | `uint64_t uploaded_render_revision`、`bool upload_revision_valid` | Renderer 內保存上次成功上傳版本；初始化／buffer 重建後 valid=false |
 | diagnostics | actual Feature Level、adapter description、HRESULT、device-removed reason | init 時及錯誤時記錄 |
 | size/state | width、height、viewport、initialized/minimized flags | resize/WM_SIZE 更新 |
 
@@ -914,7 +921,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 1. CPU game core：固定容量 ring buffer + occupancy bitset；碰撞 O(1)，不在 tick 配置 heap。
 2. Render batching：一份 cube VB/IB，一個 instance stream，一次 instanced draw（board geometry 可另一次 draw）。
 3. GPU resource lifetime：初始化建立，resize 僅重建 size-dependent resources，shutdown 統一 Release；不在 frame/tick 建立 COM object。
-4. Dynamic upload：一幀一個連續 instance batch，Map WRITE_DISCARD 一次、寫入有效資料、Unmap 一次；不做多次小 Map。
+4. Dynamic upload：一個 revision 對應一個完整連續 instance batch；只有 revision 改變才 Map WRITE_DISCARD 一次、寫入有效資料、Unmap 一次；同一 revision 的後續 frame 不重複 upload。
 5. Static data：immutable cube/board geometry、固定 pipeline state、固定 shader；不把不變資料反覆上傳。
 6. Presentation：Windows 10/11 使用 flip-model swap chain，初始雙 buffer、Present(1, 0)；不使用 GDI/OpenGL 混合繪製同一 HWND。
 7. Frame pacing：QPC fixed-step simulation 與 render/present 分離；以訊息等待或 frame-latency waitable object 避免無限 PeekMessage 空轉。waitable object 僅在正確設定 swap-chain flag 並取得 handle 後使用；不得將它與 game tick 時鐘混為一談。
@@ -1054,7 +1061,7 @@ Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM �
 - 建立固定 cube vertex/index buffer 與固定 pipeline states。
 - 建立最大容量為 945 instances 的 dynamic instance buffer。蛇節數與 berry instance 的總和不會超過棋盤格數；滿盤時沒有 berry。
 - 採唯一 16-byte `CubeInstance` layout；不建立 8-byte compact 變體。
-- 每幀只 Map WRITE_DISCARD 一次，寫入所有蛇節與 berry，再一次 Unmap。
+- 只在蛇節／berry instance list 改變時 Map WRITE_DISCARD 一次，寫入完整陣列再 Unmap；同一遊戲狀態下的後續 render frame 不重複上傳。
 - 由 GameState 產生 snake + berry instance data。
 - 加入 depth test、法線、簡單 directional lighting、orthographic top-down camera。
 - snake 全節同色，berry 為紅色方塊。
@@ -1082,7 +1089,7 @@ Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM �
 4. 手寫 Win32 host、QPC loop、message handling；先證明無 renderer 也能穩定遊戲。
 5. 手寫 Renderer 結構與 device/swap chain/resize/cleanup；先畫單一靜態 cube，檢查 feature level、Debug Layer、Present 和 resize。
 6. 手寫 cube/board HLSL、Vertex/InputLayout/constant buffer ABI；單獨驗證 shader compile 和 CreateInputLayout。
-7. 最後才接 instance data、Map/Unmap 與 DrawIndexedInstanced；先 3 節、再逐步測長蛇、滿盤。
+7. 最後才接 instance data、revision-gated Map/Unmap 與 DrawIndexedInstanced；先 3 節、再逐步測長蛇、滿盤。
 8. 只有完成 correctness baseline 後才量測 16-byte instance upload、Present pacing、GPU timestamp；不為「看起來更底層」而增加 optional paths。
 
 每次只開放一個階段的改動。若測試失敗，先修該階段的 invariant，不得跳過測試以便進入下一階段。
@@ -1118,7 +1125,11 @@ Renderer／Win32 integration 測試：
 - 最小化、restore、遮蔽、視窗暴露後仍可正確重繪。
 - D3D device／shader／buffer 任一初始化失敗時，清理先前成功建立的物件。
 - close 時先釋放 renderer 和 HDC，再 DestroyWindow。
+
 - 長度 945 的極端測試不會超出 945 instances 的容量（實際滿盤時遊戲狀態為 WON，沒有 berry instance）。
+- 連續多個 render frame 沒有 simulation/berry 變更時，`render_revision` 不變、instance buffer Map 次數必須為 0；蛇／berry instance list 變更後，下一次 render 只 Map/Unmap 一次；同版本後續 frame 不重複上傳。
+- renderer init/device recreation 後，即使 GameState revision 不變，upload-valid flag 必須為 false，第一次 render 必須完整重新上傳。
+- renderer resize 不重建 instance VB，也不使 uploaded revision 失效；只重建 size-dependent resources。
 
 ### 12.1 ABI 與 GPU integration 測試
 
