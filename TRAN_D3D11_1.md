@@ -359,7 +359,7 @@ bool game_validate_invariants(const GameState *g);
 | `game_board_get` | 取得 2-bit cell state |
 | `game_board_set` | 設定 2-bit cell state |
 | `game_direction_opposite` | 回傳反方向 |
-| `game_cell_step` | 依 Direction 對 Cell 加減一格；呼叫前保證結果在 bounds 內 |
+| `game_cell_step` | 依 Direction 對 Cell 加減一格；檢查邊界後才寫入 out，越界回傳 false，不得讓 uint8_t wraparound |
 | `game_run_append_head` | 將新 head edge 合併到最新 run 或新增 run |
 | `game_run_remove_tail_edge` | tail 前進一格並縮短／移除 oldest run |
 | `game_rng_next` | 推進私有 PRNG 並回傳 32-bit 值 |
@@ -416,7 +416,7 @@ xorshift32 的狀態循環包含所有非零 32-bit 值，不包含 0。為避�
 2. 若有 pending direction，驗證不是目前方向的反方向；套用一次並清除 pending flag。
 3. 由 head_cell 和 direction 計算 next_cell。
 4. 若 next_cell 出界，設定 GAME_OVER，保留原 board/path，不做部分更新。
-5. 讀取 `target_state=game_board_get(g,next_cell)`。
+5. 讀取 `target_state=game_board_get(g,next_cell)`。若 state 為 CELL_INVALID，視為 state corruption，設定 GAME_OVER 並立即返回，不修改 board/path。
 6. `will_grow = (target_state==CELL_BERRY)`。
 7. 若 target_state==CELL_SNAKE，只有 `!will_grow && next_cell==tail_cell` 才允許；其餘 GAME_OVER 並立即返回。
 8. 若不是成長，先清除舊 tail cell 的 board state。若舊 length>1，執行 `game_run_remove_tail_edge`；若舊 length==1，將 tail 暫時視為新位置。
@@ -613,7 +613,7 @@ typedef struct CubeInstance {
 - Cell center 的 world mapping：x = cell.x - 17.0f；z = 13.0f - cell.z；y = 0.25f。
 - Board plane 位於 y=0，world bounds 為 x∈[-17.5,17.5]、z∈[-13.5,13.5]；棋盤尺寸比例固定 35:27。
 - Snake/berry cube 的初始尺寸為 0.86 × 0.50 × 0.86 world units；cube center y=0.25，底面與 board plane 接觸，格與格之間保留約 0.14 unit 間距。
-- Board 使用單一 4-vertex triangle strip；UV 從 (0,0) 到 (35,27)，pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
+- Board 使用單一 4-vertex triangle strip；頂點順序固定為 A=(-17.5,0,+13.5)、B=(+17.5,0,+13.5)、C=(-17.5,0,-13.5)、D=(+17.5,0,-13.5)，對應 UV A=(0,0)、B=(35,0)、C=(0,27)、D=(35,27)，從 +Y 方向看時第一個三角形 winding 朝 +Y。Pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
 - Camera 使用 left-handed orthographic top-down view：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)；near/far 為 0.1/50。viewport 以 letterbox 保持 board aspect 35:27，避免視窗比例改變時格子被拉伸。
 - Light 使用固定 normalized directional vector；snake 所有 cubes 同色，berry 使用紅色。第一版不加入 shadow map、texture 或 transparency。
 
@@ -1042,8 +1042,8 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 
 ### 14.1 C bit-field 與 Nginx source
 
-1. Nginx, `src/http/ngx_http_core_module.h`（GitHub repository source file；未標示單一個人作者）。
-   https://github.com/nginx/nginx/blob/master/src/http/ngx_http_core_module.h
+1. Nginx, `src/http/ngx_http_core_module.h`（GitHub repository source file；檔案標頭列出 Igor Sysoev 與 Nginx, Inc. copyright，未標示單一個人作者）。
+   https://github.com/nginx/nginx/blob/master/src/http/ngx_http_core_module.h#L1461-L1484
    用途：核對 Nginx 在設定結構中使用 unsigned 1-bit/2-bit flags 的實例；僅作為 C bit-field 使用案例，不作為跨 ABI layout 保證。
 
 2. cppreference.com, “Bit-fields” （作者未標示；C language reference）。
@@ -1134,8 +1134,9 @@ Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須
 
 ### 14.4 本專案的 D3D11.1 optimization index
 
-23. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
+23. George Marsaglia, “Xorshift RNGs,” *Journal of Statistical Software*, 8(14), 1–6 (2003), DOI: 10.18637/jss.v008.i14。該期刊論文用於核對 xorshift RNG 家族與週期性質；JSS 官方作者說明明確列出 manuscript 與 software peer review；本文 bounded mapping 另依 32-bit nonzero state domain 推導。
     https://www.jstatsoft.org/article/view/v008i14
+    JSS peer-review process: https://www.jstatsoft.org/authors
 
 24. `einekuhmachtmuh/silk`, branch `native-d3d11-stable-0.0`, `docs/D3D_11_1_OPT_GUIDE`（專案文件；不是 peer-reviewed publication）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
