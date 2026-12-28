@@ -269,7 +269,7 @@ typedef struct GameState {
 
 `GameState` 是純 C 核心資料；`game.h` 不 include Windows、D3D11、DXGI 或 OpenGL headers。enum 的 C storage size 不屬於 GPU ABI；renderer 只將轉換後的 `uint32_t kind` 上傳。
 
-初始狀態固定為 head=(17,13)、body=(17,14)、tail=(17,15)，方向 DIR_UP；tail→head 的 run chain 初始只有一段 DIR_UP、steps=2。Board map 設定這三格為 CELL_SNAKE，再由 game_spawn_berry 選一個 EMPTY cell。tick_interval_ms=102、status=GAME_RUNNING、has_pending_direction=0。這個初始配置讓蛇位於 35×27 棋盤中央附近，且與原始三節直線蛇一致。
+初始狀態固定為 head=(17,12)、body=(17,13)、tail=(17,14)，方向 DIR_UP；tail→head 的 run chain 初始只有一段 DIR_UP、steps=2。這是將原始 `(pos_x,pos_y)` 映射為 `cell=(pos_x+17, 13-pos_y)` 的結果，保留原始 head=(0,1)、body=(0,0)、tail=(0,-1) 的相對位置。Board map 設定這三格為 CELL_SNAKE，再由 game_spawn_berry 選一個 EMPTY cell。tick_interval_ms=102、status=GAME_RUNNING、has_pending_direction=0。這個初始配置讓蛇位於 35×27 棋盤中央附近，且與原始三節直線蛇一致。
 
 ### 4.4 Circular run chain 的索引
 
@@ -624,7 +624,7 @@ Instance：
 
 ### 7.5.1 World coordinates、board 與 camera
 
-- Cell center 的 world mapping：x = cell.x - 17.0f；z = 13.0f - cell.z；y = 0.25f。
+- 舊格點座標轉換：`cell.x = old_pos_x + 17`、`cell.z = 13 - old_pos_y`。Cell center 的 world mapping：x = cell.x - 17.0f；z = 13.0f - cell.z；y = 0.25f。由此原始 head/body/tail 的 world z 分別為 +1/0/-1，方向 UP 對應 world +Z。
 - Board plane 位於 y=0，world bounds 為 x∈[-17.5,17.5]、z∈[-13.5,13.5]；棋盤尺寸比例固定 35:27。
 - Snake/berry cube 的初始尺寸為 0.86 × 0.50 × 0.86 world units；cube center y=0.25，底面與 board plane 接觸，格與格之間保留約 0.14 unit 間距。
 - Board 使用單一 4-vertex triangle strip；頂點順序固定為 A=(-17.5,0,+13.5)、B=(+17.5,0,+13.5)、C=(-17.5,0,-13.5)、D=(+17.5,0,-13.5)，對應 UV A=(0,0)、B=(35,0)、C=(0,27)、D=(35,27)，從 +Y 方向看時第一個三角形 winding 朝 +Y。Pixel shader 以 cell-periodic checker/grid 計算暗色棋盤，不逐格建立 geometry。
@@ -640,13 +640,13 @@ typedef struct SceneConstants {
     float light_dir[4];
     float ambient[4];
     float diffuse[4];
-    float snake_color[4];
+    float body_color[4];
     float berry_color[4];
 } SceneConstants;
 ```
 
 - exactly 144 bytes。
-- view_proj offset 0；light_dir 64；ambient 80；diffuse 96；snake_color 112；berry_color 128。
+- view_proj offset 0；light_dir 64；ambient 80；diffuse 96；body_color 112；berry_color 128。
 - C 使用 sizeof/offsetof/_Static_assert。
 - HLSL cbuffer b0 使用 row_major float4x4 view_proj，後接相同順序五個 float4。
 - Row-vector convention：mul(float4(position,1), view_proj)。
@@ -664,15 +664,15 @@ HLSL entrypoints：
 | Cube VS | cube_vs_main | vs_5_0 | POSITION0, NORMAL0, INSTANCECENTER0, INSTANCEKIND0 |
 | Cube PS | cube_ps_main | ps_5_0 | SV_POSITION, world normal, nointerpolation kind |
 
-Board PS 只做 checker/grid color；Cube PS 只做 kind-based snake/berry color 與 ambient + diffuse lighting。全部 opaque，alpha=1；不建立 SRV、SamplerState、BlendState 或 texture。
+Board PS 只做 checker/grid color；Cube PS 只做 kind-based head/body/berry color 與 ambient + diffuse lighting。全部 opaque，alpha=1；不建立 SRV、SamplerState、BlendState 或 texture。
 
-Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 inverse-transpose，因為不做 non-uniform scale/shear。Snake 全節同色，berry 紅色；不恢復舊版灰色 head/白色 body 差異。
+Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 inverse-transpose，因為不做 non-uniform scale/shear。保留原始配色：head 為 RGB=(0.588235,0.588235,0.588235)，body 為白色，berry 為紅色；Instance kind 區分 head/body/berry，因此不必增加 draw call 或 per-instance pipeline state。
 
 ### 7.8 每個 render frame 的呼叫順序
 
 1. Host 完成本 frame 應執行的固定 simulation ticks。
 2. renderer_render 收到 const GameState。
-3. 若 revision 改變或 upload invalid，呼叫 game_snake_copy_cells 將 tail→head cells 展開，轉為 CubeInstance；最後附加 berry instance（若存在）。
+3. 若 revision 改變或 upload invalid，呼叫 game_snake_copy_cells 將 tail→head cells 展開，轉為 CubeInstance：除最後一節外全部設為 CUBE_BODY，最後一節設為 CUBE_HEAD（length==1 時唯一一節就是 head）；最後附加 CUBE_BERRY instance（若存在）。
 4. 對 instance VB Map(WRITE_DISCARD)，copy instance_count × 16 bytes，Unmap；成功後更新 uploaded revision。
 5. OMSetRenderTargets；RSSetViewports；ClearRenderTargetView；ClearDepthStencilView。
 6. Board pass：IASetInputLayout、IASetVertexBuffers、IASetPrimitiveTopology(TRIANGLESTRIP)、VSSetShader、PSSetShader、VS/PSSetConstantBuffers、RSSetState、OMSetDepthStencilState、Draw(4,0)。
@@ -699,8 +699,9 @@ typedef struct BoardVertex {
 } BoardVertex; /* 20 bytes */
 
 typedef enum CubeKind {
-    CUBE_SNAKE = 1,
-    CUBE_BERRY = 2
+    CUBE_BODY = 1,
+    CUBE_HEAD = 2,
+    CUBE_BERRY = 3
 } CubeKind;
 
 typedef struct CubeInstance {
@@ -959,7 +960,7 @@ Runtime shader compile 固定採用 `D3DCompileFromFile` 載入 `shaders/snake.h
 
 ### 11.2 Run chain tests
 
-- 初始直線三節：length=3、run_count=1、steps sum=2。
+- 初始直線三節：head=(17,12)、body=(17,13)、tail=(17,14)，length=3、run_count=1、steps sum=2；轉換後 world z 為 +1/0/-1。
 - 同方向移動：最新 run steps +1，run_count 不變。
 - 90° 轉向：新增 run，方向/步數正確。
 - 連續兩次垂直轉向：run order 和 tail/head expansion 正確。
@@ -1014,7 +1015,7 @@ Runtime shader compile 固定採用 `D3DCompileFromFile` 載入 `shaders/snake.h
 - strict 11_1 與 explicit 11_0 compatibility mode 行為正確。
 - shader compile、CreateInputLayout、buffer creation 失敗均可安全 shutdown。
 - instance count 不超過 945；stride、offset、semantic、format 與 HLSL signature 一致。
-- 每 frame 只有 Board Draw(4,0) 和 Cube DrawIndexedInstanced(36,count,0,0,0)。
+- 每 frame 只有 Board Draw(4,0) 和 Cube DrawIndexedInstanced(36,count,0,0,0)；head/body/berry 顏色由 instance kind 選擇，不增加 draw call。
 - revision 不變時 Map 次數為 0；revision 改變後下一次 render Map/Unmap 各一次。
 - renderer/device recreate 使 upload_valid=false；resize 不重建 instance VB。
 - minimize 不 Map/Draw/Present；restore 後重新綁定 RTV/DSV/viewport。
