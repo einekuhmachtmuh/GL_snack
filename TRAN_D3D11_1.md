@@ -1,6 +1,6 @@
 # GL_snack → Direct3D 11.1 移植與重寫方案
 
-> 狀態：設計方案，尚未實作遊戲重寫、編譯或實機測試。  
+> 狀態：手寫實作規格；本文定義資料結構、函式契約、D3D11 呼叫順序與驗收條件，不提供可直接取代實作者工作的完整程式實作。尚未實作遊戲重寫、編譯或實機測試。  
 > 本次重新評估基準：`main`，起始 HEAD `a255b1f17cbd3909d4bc502d5f7732f93e4d6a58`；僅重新評估碰撞幾何前提與相關 CPU 資料結構，不變更 renderer 實作。  
 > 原始專案根目錄檔案：`README.md`、`snake.c`、`TRAN_D3D11_1.md`。  
 > 額外參考：`einekuhmachtmuh/silk` 的 `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`，blob `7b922010f1f23183116b6767f65bd9d22f796e9c`。只採用與本遊戲 workload 相符的 API／量測原則，不移植該專案的 solver、hosiery 或其他專屬設計。  
@@ -20,7 +20,7 @@
 6. **以 11_1 為預設要求，將 11_0 降級視為明確的相容模式。** 不能把「建立 device 成功」誤當成「已取得 Feature Level 11_1」；必須檢查回傳的 feature level。
 7. **部署目標先定為 Windows 10/11 x64。** 「可獨立於 MSYS2 執行」的定義是執行時不依賴 MSYS2 安裝目錄或 MSYS2 DLL，不代表可脫離 Windows 自身的 UCRT、D3D11、DXGI 等系統元件。
 
-本方案優先追求正確性、可驗證性、低配置數與可維護性；不以縮短程式碼或使用複雜幾何演算法作為優化目標。低層級優化採 workload-driven 原則：固定資源、批次提交、單次動態上傳、flip-model presentation 與可重現量測；不因 Feature Level 11_1 支援某功能就強行使用。
+本方案只保留貪吃蛇本身、3D 外觀，以及能由本 workload 證明值得保留的優化。核心原則是先讓實作者手寫並驗證每個模組，再連接 renderer；本文件提供精確規格而非自動產生整份 source。低層級優化採 workload-driven 原則：固定資源、少量 draw、一次連續 instance upload、flip-model presentation、固定步長與可重現量測；不因 Feature Level 11_1 支援某功能就強行使用。硬體分析以 Haswell HD Graphics 4400 為參照，但 Windows D3D11 的實際命令轉譯由 Intel WDDM driver 負責，Mesa 原始碼只作為可公開檢查的同代硬體 driver 結構參照。
 
 ## 2. 原始程式檢查結果
 
@@ -206,6 +206,51 @@ GL_snack/
 
 `GameState` 是 renderer 的唯讀輸入；renderer 不得以「畫面上的位置」反推遊戲碰撞或蛇身狀態。
 
+### 3.1 檔案責任及依賴方向
+
+保持四個主要模組，不增加 entity/component system、resource manager framework 或通用 renderer abstraction：
+
+| 檔案 | 公開責任 | 依賴方向 |
+|---|---|---|
+| `include/game.h`、`src/game.c` | 格點、蛇身 ring buffer、occupancy、碰撞、berry、方向及勝負 | 純 C；不得 include Windows、D3D11、DXGI |
+| `include/renderer_d3d11.h`、`src/renderer_d3d11.c` | D3D device、swap chain、固定 GPU resources、instance upload、draw、Present | 可讀取 `GameState`，不得修改遊戲狀態 |
+| `include/math3d.h`、`src/math3d.c` | Vec3、Mat4、view/projection、矩陣乘法 | 不依賴 Win32 或遊戲規則 |
+| `src/main_win32.c` | HWND、訊息、QPC、輸入轉交、啟停與模組生命週期 | 呼叫 Game 與 Renderer 公開介面，不直接操作 D3D resource |
+
+`GameState` 是唯一遊戲狀態來源；`Renderer` 是 GPU resource 的唯一 owner。Win32 host 只協調兩者，不複製一份蛇身或 berry 狀態。不得讓 renderer 依畫面 pixel、depth buffer 或 instance buffer 反推碰撞。
+
+### 3.2 自訂函式的命名與介面契約
+
+以下是實作者應手寫的函式介面規格，不是已實作程式。函式名稱在四個模組內固定使用小寫 snake_case；模組外只呼叫標示為 Public 的函式。所有可能失敗的 D3D 建立／resize／render 函式回傳原始 `HRESULT`，不可只回傳不含原因的 bool。
+
+| 函式 | 可見性 | 參數／回傳 | 唯一責任及不變量 |
+|---|---|---|---|
+| `game_init` | Public | `void (GameState *g, uint32_t seed)` | 完整初始化所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；不得配置 heap |
+| `game_queue_direction` | Public | `bool (GameState *g, Direction d)` | 驗證 enum、反方向限制及單一 pending slot；成功只記錄輸入，不移動蛇 |
+| `game_step` | Public | `void (GameState *g)` | 一次且僅一次 simulation tick；依 4.3 的固定順序完成或拒絕移動 |
+| `game_snake_cell_at` | Public | `bool (const GameState *g, uint16_t from_head, Cell *out)` | 以 0 表示 head、length-1 表示 tail；越界回傳 false，不修改 state |
+| `game_validate_invariants` | Test/Debug | `bool (const GameState *g)` | 全量核對 ring buffer、occupancy、相鄰性、berry 與長度；Release 不必每 tick 呼叫 |
+| `game_cell_in_bounds` | Private | `bool (Cell c)` | 檢查 0≤x<35、0≤z<27 |
+| `game_cell_index` | Private | `uint16_t (Cell c)` | 僅對已驗證格點回傳 z*35+x |
+| `game_occupancy_test/set/clear` | Private | 依讀寫操作收受 `GameState*` 和 `Cell` | 只讀寫 15 個 uint64_t word；不得接受未驗證座標 |
+| `game_rng_next`、`game_rng_bounded` | Private | 固定寬度 PRNG state | 不讀取全域 `rand()` 狀態；bounded 版本須避免模數偏差或記錄其可接受的簡化 |
+| `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON` |
+| `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
+| `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
+| `renderer_render` | Public | `HRESULT (Renderer *r, const GameState *g)` | 將唯讀 GameState 轉成 CPU instance stream、upload、draw、Present |
+| `renderer_shutdown` | Public | `void (Renderer *r)` | 可重複呼叫；解除 context references，按 owner 關係 Release 所有 COM object，指標清 NULL |
+| `renderer_create_device` | Private | `HRESULT (Renderer *r, bool require_11_1)` | 建立 hardware device 並記錄實際 feature level/adapter；依 6.2 僅在 E_INVALIDARG 情況重試 |
+| `renderer_create_swap_chain` | Private | `HRESULT (Renderer *r, HWND hwnd)` | 建立 HWND flip-model swap chain |
+| `renderer_create_size_resources` | Private | `HRESULT (Renderer *r, UINT width, UINT height)` | 建立 RTV、depth texture、DSV 及 viewport |
+| `renderer_create_pipeline` | Private | `HRESULT (Renderer *r)` | 建立 shaders、input layouts、rasterizer/depth states 及 constant buffer |
+| `renderer_create_geometry` | Private | `HRESULT (Renderer *r)` | 建立不可變 board/cube VB/IB 及固定容量 dynamic instance VB |
+| `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 按 head→tail 順序寫 CPU instance array；不得變更 GameState |
+| `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 每次 render 最多一次 WRITE_DISCARD Map、連續 copy、Unmap |
+| `app_init/run/shutdown` | Public to WinMain | 由 `App*` 收受 | 統一 Win32、Game、Renderer 啟動／執行／關閉順序；shutdown 可重複呼叫 |
+| `window_proc` | Private callback | Win32 WndProc signature | 只處理訊息、更新 flags、轉交方向命令；不在 callback 中執行 game_step 或 GPU draw |
+
+Public 函式的前置條件、後置條件與失敗路徑，必須在 header 註解及測試中一致。Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
+
 ## 4. 遊戲核心重寫規格
 
 ### 4.1 棋盤與固定容量
@@ -337,6 +382,35 @@ typedef struct GameState {
 - restart 必須重新初始化 direction、pending direction、status、score、length、occupancy、berry 及計時資料。
 
 不要再使用 `dir_x/dir_y` 的 0/1/2 位元編碼。
+
+### 4.6 遊戲核心函式契約與索引語意
+
+`game.h` 只公開 `Cell`、`Direction`、`GameStatus`、`Snake`、`GameState` 及 3.2 的 Public 函式。occupancy helpers、PRNG helpers、berry selection helper 留在 `game.c` 的 file scope。
+
+Ring buffer 唯一索引定義：
+
+- `head_slot` 永遠指向目前蛇頭。
+- 從 head 往 tail 讀取第 k 節，slot 是 `(head_slot + BOARD_CELLS - k) % BOARD_CELLS`，其中 `0 <= k < length`。
+- `tail_slot = (head_slot + BOARD_CELLS - length + 1) % BOARD_CELLS`。
+- 推進新 head 前，普通移動可回收的 tail slot 是上述 tail_slot；成長時不得先回收 tail。
+- `game_snake_cell_at(g,k,out)` 必須採同一方向定義，Renderer 不可自行複製另一套 ring arithmetic。
+
+Occupancy bitset：
+
+- `BOARD_CELLS=945`，word count = ceil(945/64)=15。
+- `word = index >> 6`；`bit = index & 63`；mask 使用 `UINT64_C(1) << bit`。
+- 最後一個 word 只有 49 個有效 bit；其餘 15 個高 bit 必須維持 0。
+- `game_cell_index` 的參數必須先通過 bounds check，不能把負數 Cell cast 成 unsigned 後再計算 index。
+
+`game_step` 的錯誤原子性：
+
+- 牆外或自撞時只改 `status`，不得部分推進 ring buffer 或 occupancy。
+- 不成長且 `nextCell == tailCell` 時，先解除 tail 的 bit，再寫入新 head；這是唯一允許進入已佔用格的例外。
+- 成長時不清 tail bit；因此命中 tail 格仍是自撞。
+- 新 berry 只能在完成新 head occupancy 後生成；沒有空格時 `has_berry=0` 且 `status=GAME_WON`。
+- `game_queue_direction` 在已有 pending direction 時採「第一個合法輸入優先」；後續 key event 不覆寫本 tick 的 pending value。若實作選擇「最後一個合法輸入優先」，必須改測試及本文規格，不能兩者混用。
+
+Renderer 對 `GameState` 只透過 const pointer 讀取；讀取每節時呼叫 `game_snake_cell_at`，或在 renderer 內使用已明確複製的相同索引公式，但不可寫回 ring buffer。
 
 ## 5. Win32 訊息與固定步長時鐘
 
@@ -501,6 +575,62 @@ Constant buffer：
 
 這份 capability record 是診斷資訊，不是功能支援度排名。沒有被程式使用的功能，不應因支援旗標為 TRUE 而增加程式路徑。
 
+### 6.8 D3D11.1 Renderer 的精確建立與每幀呼叫順序
+
+以下列出實作者真正需要呼叫的 API；所有建立函式都要檢查 HRESULT，所有 context setter/draw 函式本身回傳 void，但仍須由 Debug Layer/InfoQueue 驗證其 binding 合法性。
+
+Device 與 DXGI 建立：
+
+1. `D3D11CreateDevice`：首選 `D3D_DRIVER_TYPE_HARDWARE`、Feature Level 11_1/11_0 清單；回傳 `ID3D11Device`、immediate `ID3D11DeviceContext` 及實際 Feature Level。
+2. 對 device/context 各自 `QueryInterface(IID_ID3D11Device1 / IID_ID3D11DeviceContext1)`；失敗時只可使用基礎 D3D11 API，不能呼叫 11.1 interface method。
+3. 由 device `QueryInterface(IID_IDXGIDevice)`；接著 `IDXGIDevice::GetAdapter`、`IDXGIAdapter::GetParent(IID_IDXGIFactory2)`。
+4. `IDXGIFactory2::CreateSwapChainForHwnd` 建立 `IDXGISwapChain1`。使用雙 buffer、`DXGI_FORMAT_R8G8B8A8_UNORM`、sample count 1、`DXGI_SWAP_EFFECT_FLIP_DISCARD`；此 effect 以 Windows 10/11 為目標，不當成 Windows 8 通用能力。
+5. 不要另行呼叫 `D3D11CreateDeviceAndSwapChain`，避免把舊 swap-chain 建立路徑與 Factory2 flip-model 路徑混在同一方案。
+
+固定 geometry 與 pipeline 建立：
+
+1. `ID3D11Device::CreateBuffer` 建立 cube VB/IB、board VB、instance VB、scene constant buffer。Static VB/IB 用 IMMUTABLE；instance VB 用 DYNAMIC + CPU_ACCESS_WRITE；scene CB 用 DEFAULT。
+2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `CreateVertexShader`、`CreatePixelShader`。`D3DCompile` 的 code blob 僅需保留至 Create*Shader 與 CreateInputLayout 完成，之後 Release。
+3. `CreateInputLayout` 分別建立 board layout 和 cube layout；signature 必須與各自 VS bytecode 相符。
+4. `CreateRasterizerState` 建立 back-face culling、solid fill、depth clip enabled 狀態；`CreateDepthStencilState` 設 depth enable/write、比較函式 LESS 或 LESS_EQUAL。第一版全部 opaque，不建立 BlendState、不開 alpha blending。
+5. `CreateTexture2D` 建立 depth texture；`CreateDepthStencilView` 建立 DSV；swap chain `GetBuffer(0)` 後用 `CreateRenderTargetView` 建立 RTV。
+6. Scene CB 先由 `UpdateSubresource` 寫入 camera/light/color constants；只有 camera、projection 或視覺參數改變時才更新，不逐 instance 更新 constant buffer。
+
+每一個有效 render frame 的唯一順序：
+
+1. Host 先將本幀應執行的固定 simulation ticks 完成；renderer 收到 const GameState。
+2. `renderer_build_instances` 依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
+3. `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`；只 copy `instanceCount * sizeof(CubeInstance)` bytes；`Unmap`。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
+4. `OMSetRenderTargets(1,&RTV,DSV)`；`RSSetViewports(1,&viewport)`；`ClearRenderTargetView` 清 color；`ClearDepthStencilView` 清 depth（及需要時 stencil）。
+5. Board pass：設定 board InputLayout、board VB、TRIANGLESTRIP、BoardVS/BoardPS、scene CB；呼叫 `Draw(4,0)`。
+6. Cube pass：`IASetInputLayout(cubeLayout)`；`IASetVertexBuffers(0,2,{cubeVB,instanceVB},{24,16},{0,0})`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；設定 cube VS/PS、VS/PS constant buffer、RasterizerState、DepthStencilState。
+7. 呼叫 `DrawIndexedInstanced(36, instanceCount, 0, 0, 0)`；同一個 cube mesh 被每筆 instance data 重複使用。
+8. 呼叫 `IDXGISwapChain::Present(1,0)`。檢查 device removed/reset 等錯誤；不要在每幀額外呼叫 `Flush`。
+9. Flip-model Present 後，下一幀開始前重新綁定當前 back-buffer RTV；不要假設 OM binding 仍指向相同 back buffer。
+
+每幀固定只有 Board 一次 draw + Cube 一次 instanced draw。除 shader/resource 初始化、resize、Debug 診斷和 profiling 外，正常 render path 不產生其他 resource、query 或 COM object。
+
+### 6.9 Renderer 結構與容量規格
+
+`Renderer` 是所有 GPU COM reference 的唯一 owner，至少包含：
+
+| 欄位 | 型別／容量 | 生命週期 |
+|---|---|---|
+| device/context | `ID3D11Device*`、`ID3D11DeviceContext*` | renderer init 至 shutdown |
+| 11.1 interfaces | `ID3D11Device1*`、`ID3D11DeviceContext1*`，可為 NULL | QueryInterface 成功才持有 |
+| DXGI | `IDXGIDevice*`、`IDXGIAdapter*`、`IDXGIFactory2*`、`IDXGISwapChain1*` | renderer init 至 shutdown |
+| size resources | RTV、depth texture、DSV | resize 時整組 release/recreate |
+| immutable geometry | board VB、cube VB/IB | 建立一次 |
+| dynamic instance | instance VB，capacity 945 × 16 = 15,120 bytes | 建立一次；每個 render frame 更新 |
+| shaders/layouts | board/cube VS/PS、board/cube InputLayout | 建立一次 |
+| fixed state | rasterizer、depth-stencil state | 建立一次 |
+| constants | scene CB，144 bytes | 建立一次；camera/lighting 變動時 UpdateSubresource |
+| CPU staging | `CubeInstance cpu_instances[945]`、instance_count | Renderer 內固定容量，不配置 heap |
+| diagnostics | actual Feature Level、adapter description、HRESULT、device-removed reason | init 時及錯誤時記錄 |
+| size/state | width、height、viewport、initialized/minimized flags | resize/WM_SIZE 更新 |
+
+`renderer_init` 若在第 k 個資源建立失敗，已建立的欄位必須能交給 `renderer_shutdown` 安全釋放；不得要求 caller 猜測初始化完成到哪一步。Renderer 的 bool/flags 不可取代 HRESULT 記錄。
+
 ## 7. 3D 場景與蛇身呈現
 
 ### 7.1 世界座標
@@ -531,36 +661,50 @@ Constant buffer：
 
 ### 7.3 Mesh 與 instance data
 
-Cube mesh 每個面使用獨立法線，24 vertices、36 indices；VB/IB 建立一次並保持 IMMUTABLE。一次 DrawIndexedInstanced(36, instanceCount, 0, 0, 0) 提交所有 cube。
+本方案只保留一種正式 instance layout，不再保留 8-byte compact layout 分支。945 筆、每筆 16 bytes，單幀最大 upload 為 15,120 bytes；對這個數量，省下約 7.5 KB 並不足以抵銷另一套 InputLayout、HLSL input signature、座標轉換路徑與 ABI 驗證成本。
 
-簡單、容易驗證的 baseline instance layout：
+靜態 cube mesh：
 
-    typedef struct CubeInstance {
-        float center[3];
-        uint32_t kind; /* SNAKE 或 BERRY */
-    } CubeInstance;
+- `CubeVertex`：`float position[3]` + `float normal[3]`，stride = 24 bytes。
+- 24 vertices：每個面 4 vertices，以面為單位提供獨立法線，避免 cube 面法線被錯誤平滑。
+- 36 個 `uint16_t` indices：每面 2 triangles，共 12 triangles；index buffer size = 72 bytes。
+- Cube VB/IB 使用 `D3D11_USAGE_IMMUTABLE`，建立後永不更新。
+- Position、normal 順序、face winding、normal direction 必須由測試 cube 與 back-face culling 驗證。
 
-這是 16-byte stride。蛇節與 berry 的中心由 CPU 轉換成世界座標；shader 依 kind 選擇固定尺寸與顏色。這個 layout 不需要每筆重複傳送 scale[3] 和 color[4]，因為蛇節統一尺寸／顏色，berry 也只有一種尺寸／顏色。
+單一 instance layout：
 
-可量測的 compact layout 候選：
+```c
+typedef enum CubeKind {
+    CUBE_SNAKE = 1,
+    CUBE_BERRY = 2
+} CubeKind;
 
-    typedef struct CubeCellInstance {
-        uint16_t x;
-        uint16_t z;
-        uint32_t kind;
-    } CubeCellInstance;
+typedef struct CubeInstance {
+    float center[3];
+    uint32_t kind;
+} CubeInstance;
+```
 
-此 layout 為 8 bytes；InputLayout 使用 DXGI_FORMAT_R16G16_UINT 與 DXGI_FORMAT_R32_UINT，VS 將整數格點轉成 XZ world position。它可把 instance upload bytes 減半，但會把格點轉換工作移到 VS。由於每幀最多 945 instances，兩種 layout 的絕對成本都很低；先以 16-byte baseline 保持程式簡單，再用 CPU frame time、Map 時間、GPU timestamp 與 frame capture 比較。不可僅憑資料較小就宣稱整體更快。
+ABI 必須為 16-byte stride；`offsetof(CubeInstance, kind)==12`。這個 layout 不攜帶逐 instance scale/color，因蛇節尺寸和顏色相同，berry 也只有固定尺寸和顏色；VS/PS 依 kind 使用固定常數。若日後真的加入不同蛇節尺寸或方向 transform，先證明視覺需求，再一次擴充 ABI，不預先預留未使用欄位。
 
-兩種 layout 均須：
-- 以 _Static_assert(sizeof(...)) 及 offsetof 固定 C ABI。
-- instanceCount 不可超過 BOARD_CELLS；berry 與蛇節合計最多 945。
-- instance buffer capacity 依 byte stride 計算，建立時做乘法溢位檢查。
-- kind 必須是明確 enum；不可用浮點顏色值作未定義的 tag。
-- InputLayout semantic、format、slot、offset、classification、step rate 必須與 HLSL input signature 一致。
-- 只在 CPU 將 GameState 映射到 GPU instance array；renderer 不可修改 GameState。
+Cube InputLayout：
 
-Board plane/grid geometry 是靜態資料，獨立一個 draw 或與 cube draw 分開皆可；先用一個靜態 board draw 加一個 instanced cube draw，不要把 945 格棋盤線條做成每格獨立物件。
+| Semantic | Format | Slot | Offset | Classification | Step rate |
+|---|---|---:|---:|---|---:|
+| `POSITION0` | `DXGI_FORMAT_R32G32B32_FLOAT` | 0 | 0 | `D3D11_INPUT_PER_VERTEX_DATA` | 0 |
+| `NORMAL0` | `DXGI_FORMAT_R32G32B32_FLOAT` | 0 | 12 | `D3D11_INPUT_PER_VERTEX_DATA` | 0 |
+| `INSTANCECENTER0` | `DXGI_FORMAT_R32G32B32_FLOAT` | 1 | 0 | `D3D11_INPUT_PER_INSTANCE_DATA` | 1 |
+| `INSTANCEKIND0` | `DXGI_FORMAT_R32_UINT` | 1 | 12 | `D3D11_INPUT_PER_INSTANCE_DATA` | 1 |
+
+HLSL input semantic name/index、型別、順序及 slot/stride/offset 必須與 InputLayout 一致。kind 是整數，不可先轉 float 再猜 enum；將 kind 傳到 PS 時使用 `nointerpolation uint`。
+
+Board geometry：
+
+- `BoardVertex` 為 position float3 + UV float2，stride 20 bytes。
+- 一個不可變 VB，4 vertices，以 `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP` 和 `Draw(4,0)` 畫兩個 triangles。
+- Board Pixel Shader 直接用 UV 計算深淺棋盤格和細網格線，不建立 texture，不每格建立幾何物件。若網格線使用 screen-space derivative 做抗鋸齒，僅能在 PS 使用 `fwidth`；首版可先用固定寬度線，避免為視覺細節增加另一個 pass。
+
+Instance count = `snake.length + (has_berry ? 1 : 0)`，必須不大於 945。CPU array 和 GPU instance buffer 都按 945 capacity 配置；滿盤時 `has_berry=0`。CPU 按 head→tail 輸出蛇節，berry 放在最後一筆；kind 只能是上表 enum 中的值。
 
 ### 7.4 Shader 與光照
 
@@ -573,6 +717,20 @@ Board plane/grid geometry 是靜態資料，獨立一個 draw 或與 cube draw �
 - Snake 全部 instance 使用同一色，避免 shader 按 head/body 分別著色。
 
 矩陣的 row/column-major 與 `mul(vector, matrix)`／`mul(matrix, vector)` 慣例必須在 `math3d.h` 和 HLSL 中統一。不要同時在 CPU 和 shader 各自轉置矩陣。請用已知點（棋盤中心、四角、camera target）測試投影正確性。
+
+### 7.5 蛇身、棋盤及視覺參數規格
+
+外觀僅保留簡單幾何，不引入材質系統：
+
+- Board 是暗色 XZ 平面，使用兩種低對比度深色交錯棋盤格和細網格線；不載入 texture，不建立每格 mesh。
+- 所有 snake segment 使用完全相同的淺色（初始可用近白或淺青灰）；不再讓 head 與 body 使用兩種不同色。
+- Berry 是單一紅色 cube，與蛇身 cube 同樣使用 cube mesh；可略小或略大，但尺寸在 shader 中固定，不新增 per-instance scale 欄位。
+- Cube 的 24 vertices 讓六個面有獨立法線；以單一 directional light + ambient diffuse 表現面向和高度，不建立 shadow map。
+- 各蛇節中心對應格點中心；cube 底面與 board 間留極小間隙，避免 z-fighting。間距是視覺參數，不可改變格點碰撞或 movement distance。
+- Camera 使用 orthographic projection、略微傾斜的 top-down view，target 為棋盤中心；pitch 角度按視覺校準，保持全部 35×27 棋盤可見。
+- 視窗 resize 只改 projection aspect/extent 和 size-dependent target；不得重建 cube VB/IB、instance VB、shader 或 state object。
+
+建議先固定下列初始參數，再根據實機畫面調整：grid spacing=1.0；snake cube X/Z extent 約 0.84–0.90；snake cube height 約 0.55–0.70；berry 尺寸約 0.60–0.75；board y=0；snake cube 底面略高於 board。以上是視覺起點，不是硬體規格或物理尺寸。若頭部或身體增加圓角、眼睛、材質或陰影，必須另增 mesh/shader cost 和驗收案例，不要先納入首版。
 
 ## 8. D3D11 COM 與 Win32 資源生命週期
 
@@ -723,7 +881,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 
 | 技術 | 本方案決策 | 啟用條件／風險 |
 |---|---|---|
-| 8-byte compact instance | 候選，不先取代 16-byte baseline | 量測 upload/CPU/GPU；VS 格點轉換不可成為新瓶頸 |
+
 | WRITE_NO_OVERWRITE append ring | 暫不採用 | 必須有多 batch append 的真實需求、查 capability、證明不覆寫 GPU in-flight range |
 | D3D11.1 dynamic constant-buffer NO_OVERWRITE | 暫不採用 | 只有多個 constant ranges 且 partial update/offsetting 確實減少 CPU cost 才評估 |
 | ConstantBufferOffsetting / SetConstantBuffers1 | 暫不採用 | 單一 scene cbuffer 不需要 256-byte range allocator |
@@ -754,6 +912,58 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 - 正確性：比較畫面、instance count、蛇節順序、berry 位置；優化不得改變 deterministic game-state trace。
 
 結果至少報告 median/P95、樣本數、warm-up、GPU/driver、解析度、vsync、build type。若差異落在量測雜訊內，保留較簡單的實作。不得只以理論頻寬、指令數或單次 FPS 宣稱提升。
+
+### 10.6 Haswell HD Graphics 4400 的硬體模型
+
+主參照型號限定為 Intel Core i5-4200U：Intel 規格頁列出 HD Graphics 4400、Graphics Base Frequency 200 MHz、Graphics Max Dynamic Frequency 1.00 GHz、Device ID 0xA16，以及系統記憶體 Max Memory Bandwidth 25.6 GB/s。Mesa PCI ID table 把 0x0A16 分類為 `hsw_gt2`，名稱為 Intel HD Graphics 4400。不得把其他 SKU 的最高時脈、記憶體頻寬或 GT2 配置當成每台 HD 4400 都相同。
+
+硬體解讀：
+
+- i5-4200U 的 HD 4400 是 Haswell 世代整合式 GPU；CPU 與 GPU 使用平台 system memory subsystem。Intel 的 25.6 GB/s 是此 SKU 在支援記憶體組態下列出的最大記憶體頻寬，不是本程式可獨占的 GPU 頻寬，也不是實際 Map 或 draw bandwidth。
+- Intel 規格列出的 Graphics Max Dynamic Frequency 是上限，不表示遊戲 render 時 GPU 恆定運作於 1.00 GHz；實際頻率受電源、溫度、平台與 driver policy 影響。
+- D3D11 dynamic buffer 的 Map pointer 是 API/driver 提供的 CPU mapping；不能宣稱它必然是無複製的 GPU-visible physical memory。WRITE_DISCARD 允許 runtime/driver 以 resource renaming 或其他實作方式避免覆寫 GPU 尚在讀取的舊資料，實作者只依賴 API contract。
+- 945 個 cube instances 的資料上限為 15,120 bytes/frame；cube geometry 576 bytes、indices 72 bytes；board VB 80 bytes。這是極小的 geometry/upload workload。除非解析度極高或顯示同步設定特殊，先驗上不應把 ALU、texture bandwidth、EU occupancy、groupshared 或 shader register pressure 當成主要瓶頸。
+- Board plane 覆蓋大部分 client area，其 pixel coverage 可能比 cube geometry 更重要；Board PS 應只有 UV checker/grid 計算。不要引入透明、texture sampling、normal map、shadow map 或多 pass。
+- 兩個 draw calls/frame 是本方案的 CPU/driver submission baseline；instancing 主要避免 945 次個別 draw 和 repeated mesh state，不是聲稱在此 workload 一定比兩次 draw 有高 FPS。
+- Present(1,0) 的 vsync/frame pacing 很可能支配使用者看到的 frame interval；GPU timestamp 只量 GPU command 範圍，不等於 Present 等待、DWM 合成或 scanout latency。
+
+此段以 i5-4200U 作具體產品參照；若目標實機是其他 HD 4400 SKU，必須先讀實際 PCI device ID、CPU/GPU clock、memory channel/type、BIOS shared memory 與 driver version，再更新規格，不可只憑「HD 4400」品牌標籤推定完全相同。
+
+### 10.7 從 D3D11 call 到 Haswell 3D pipeline 的對照
+
+下表是硬體/driver 的概念映射，不是 D3D11 API 的內部實作保證：
+
+| 應用程式／D3D11 動作 | Intel Haswell hardware 概念 | 程式設計意義 |
+|---|---|---|
+| CPU 寫 GameState、生成 CubeInstance | CPU-side work，尚未進 3D pipeline | 遊戲碰撞仍由 CPU bitset 完成 |
+| Map WRITE_DISCARD / memcpy / Unmap | driver 管理 dynamic resource 的 CPU/GPU 可見儲存 | 單一連續 stream；不假設實體零複製 |
+| IASetVertexBuffers / IASetIndexBuffer / DrawIndexedInstanced | VF (Vertex Fetch) 取得 vertex/index/instance element，按 input format 重組 | slot/stride/offset/step rate 和 HLSL signature 必須一致 |
+| VSSetShader / VS constants | VS threads 在 EU 執行 vertex shader | 每個 cube 頂點使用 instance center、kind、ViewProjection 做 transform |
+| Clip / primitive processing | CLIP fixed-function clipping、primitive assembly/metadata | 不需要 Geometry Shader/Tessellation |
+| triangle setup | SF (Strip/Fan) fixed-function setup | triangle winding/culling 必須正確 |
+| rasterization | WM (Windower/Masker) 產生 coverage | cube/board 的螢幕覆蓋面積決定 fragment 工作量 |
+| PSSetShader | Pixel Shader threads 在 EU 執行 | 只做 ambient + directional diffuse / checkerboard |
+| depth test/write、color output | depth/stencil 及 Pixel Backend/Color Calculator | opaque pass、depth write；不啟用 blending |
+| Present(1,0) | DXGI/WDDM/display scheduling path | 不可將 GPU draw timestamp 當作 end-to-end frame latency |
+
+Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM 和 Pixel Backend 列為 3D pipeline stages；其中 CS 負責傳送 3D pipeline commands 並將 constant data 放入 URB；VF 讀取與重組 vertex data 並寫入 Vertex URB Entries；CLIP/SF 為 fixed-function stage；WM 做 rasterization/visibility coverage；Pixel Backend 完成 pixel/depth/color 相關處理。這些是硬體引擎規格，不表示應用程式能直接控制這些單元的排程。
+
+### 10.8 Mesa 原始碼視角及其限制
+
+**版本限制必須先說明：** Mesa 官方 Amber 文件指出，Mesa 21.3 之後非-Gallium DRI drivers（包含 i965）已從主線移除，只在 Amber branch 維護 critical fixes；Intel 舊 GPU 的使用者應依硬體選擇 Iris 或 Crocus。Haswell 屬 Crocus 對應的舊世代範圍。因此，下列 i965 源碼用來理解 Haswell 舊 classic driver 如何整理 draw/state/command path，不把它宣稱為目前主線 driver，也不把這些函式硬套成 Windows D3D11 implementation。
+
+以公開 Mesa i965 source 中可見的職責作對照：
+
+- `brw_draw.c::brw_draw_prims`：接收並展開 draw primitive 呼叫；`brw_init_draw_functions` 將 Mesa Draw entry point 接到 `brw_draw_prims`。
+- `brw_draw_upload.c::brw_prepare_vertices`：根據 vertex shader 需要的 input attributes 準備 vertex data/array state。
+- `genX_state_upload.c`：把 driver state 轉為 Gen hardware state packets；可看到 `3DSTATE_VERTEX_BUFFERS`、`3DSTATE_VERTEX_ELEMENTS`、push-constant packets，以及 Haswell/GFX_VERx10==75 state atom list 包含 `gfx7_l3_state`、`gfx7_push_constant_space`、`gfx7_urb` 等設定。
+- `gfx7_urb.c`：依 shader stage、entry size、GS/tessellation presence 與 device info 配置 URB；應用程式不應手動配置 URB。
+- `brw_batch.c`：處理 command batch emission/submission 的 driver-side 工作。
+- `brw_context.c`／`hsw_queryobj.c`：Haswell-specific query function setup；不能由 source path 推論每一個 timestamp/query 在所有 driver version 的成本一致。
+
+對本程式最重要的映射是：D3D11 InputLayout/VertexBuffer/IndexBuffer/instance step rate 最終要被 Intel Windows driver 轉換成 VF 可消化的 vertex state；D3D11 shader/constants 轉成 VS/PS state 與 GPU-visible data；DrawIndexedInstanced 變成 primitive processing/draw command；driver 管理 command batches、state packets、resource residency 與 synchronization。Mesa i965 source 可以幫助理解這一類 driver 工作，但 D3D11 app 在 Windows 上使用的是 Windows Intel WDDM UMD/KMD，不會呼叫 Mesa 的 `brw_*` 函式。
+
+不要從 Mesa source 將 `gfx7_l3_state`、URB partition、EU threads、register allocation 或 batch packet 數寫死在 GL_snack；這些是 driver/hardware scheduling responsibility。使用 D3D11 API、穩定 input layout、少量 state change 和簡單 shader 即足夠。
 
 ## 11. 重寫分階段與驗收條件
 
@@ -818,6 +1028,21 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 
 **完成條件：** UCRT64 可重現建置；乾淨 Windows 10/11 x64 不需 MSYS2 PATH 即可執行；所有 COM／Win32 resource 有明確釋放路徑。
 
+### 11.1 按照手寫順序的實作檢查點
+
+每個階段由實作者自行撰寫該模組的 header/source，完成一項就編譯與測試，不要求一次產生整套程式：
+
+1. 先手寫 `game.h` 中的 enum、Cell、Snake、GameState 及函式宣告；檢查 `sizeof`、欄位語意、ring buffer index 公式。
+2. 手寫 `game.c` 的 bounds/index/occupancy helpers，再寫初始化、轉向、step、berry 及 invariant validator；先完成純 C 測試。
+3. 手寫 `math3d.h/.c` 的 Vec3/Mat4 與 view/projection；用已知座標測試矩陣 convention，不先連 D3D。
+4. 手寫 Win32 host、QPC loop、message handling；先證明無 renderer 也能穩定遊戲。
+5. 手寫 Renderer 結構與 device/swap chain/resize/cleanup；先畫單一靜態 cube，檢查 feature level、Debug Layer、Present 和 resize。
+6. 手寫 cube/board HLSL、Vertex/InputLayout/constant buffer ABI；單獨驗證 shader compile 和 CreateInputLayout。
+7. 最後才接 instance data、Map/Unmap 與 DrawIndexedInstanced；先 3 節、再逐步測長蛇、滿盤。
+8. 只有完成 correctness baseline 後才量測 16-byte instance upload、Present pacing、GPU timestamp；不為「看起來更底層」而增加 optional paths。
+
+每次只開放一個階段的改動。若測試失敗，先修該階段的 invariant，不得跳過測試以便進入下一階段。
+
 ## 12. 必須加入的測試案例
 
 遊戲核心測試不依賴 GPU，至少應涵蓋：
@@ -850,6 +1075,21 @@ Renderer／Win32 integration 測試：
 - D3D device／shader／buffer 任一初始化失敗時，清理先前成功建立的物件。
 - close 時先釋放 renderer 和 HDC，再 DestroyWindow。
 - 長度 945 的極端測試不會超出 945 instances 的容量（實際滿盤時遊戲狀態為 WON，沒有 berry instance）。
+
+### 12.1 ABI 與 GPU integration 測試
+
+除了既有測試，必須加入以下 GPU-side assertions/inspection：
+
+- `sizeof(CubeVertex)==24`、`sizeof(CubeInstance)==16`、`offsetof(CubeInstance,kind)==12`。
+- `sizeof(SceneConstants)==144`，所有 cbuffer fields offset 與 HLSL 16-byte register packing 對齊；CPU matrix convention 與 HLSL `row_major`/`mul` 完全一致。
+- Cube VB=576 bytes、IB=72 bytes、Board VB=80 bytes、instance VB=15,120 bytes；建立 buffer 的 ByteWidth 與 CPU stride/capacity 一致。
+- Cube InputLayout slot0 stride 24、slot1 stride 16、instance step rate 1；用 shader signature 驗證 semantic/index/format。
+- Instance count 為 0 或大於 945 時不 draw；合法遊戲中長度至少 1，故正常 snake instance count 也至少 1。
+- Draw call count 每 frame 為 2：Board `Draw(4,0)` 和 Cube `DrawIndexedInstanced(36,count,0,0,0)`。
+- PIX/RenderDoc capture（目標系統支援時）核對 Board pass、cube VB/IB、instance slot、constant buffer、depth state、RTV/DSV、viewport 和 Present frame；capture 是診斷，不拿來取代實機效能量測。
+- Debug Layer/InfoQueue 不得出現 invalid InputLayout、buffer overrun、hazard、invalid view、wrong constant buffer range 或 live object leak。
+- 最小化時不 Map、不 Draw、不 Present；restore 後重綁 RTV/DSV 和 viewport 再 render。
+- Resize 後 back-buffer references 全數釋放，固定 geometry/shader/instance VB identity 不變。
 
 ## 13. 實作時應避免的方向
 
@@ -892,6 +1132,116 @@ Renderer／Win32 integration 測試：
 
 ---
 
+## 15. Haswell / Mesa / D3D11 參考資料與來源範圍
+
+下列來源已逐一核對存在與頁面／檔案標題。官方 API 文件作者欄未標示個人作者者，明確記為「未標示個人作者；發布者 Microsoft」。Mesa source 檔的著作權標頭通常列出 copyright holder 而非唯一作者，不據此猜測單一作者。本文沒有複製非中文原文段落。
+
+### 15.1 Intel 硬體與 Haswell PRM
+
+1. Intel Corporation, “Intel® Core™ i5-4200U Processor Specifications”。
+   https://www.intel.com/content/www/us/en/products/sku/75459/intel-core-i54200u-processor-3m-cache-up-to-2-60-ghz/specifications.html
+   用途：產品代號 Haswell、HD Graphics 4400、200 MHz base、1.00 GHz max dynamic、Device ID 0xA16、Max Memory Bandwidth 25.6 GB/s。Max Memory Bandwidth 是平台記憶體規格，不是 GPU 專屬實測頻寬。
+
+2. Intel Corporation, “Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family … Volume 7: 3D Media GPGPU Engine (Haswell)” (2014-01-21)。
+   https://cdrdv2-public.intel.com/690973/intel-gfx-prm-osrc-hsw-3d-media-gpgpu-engine_0.pdf
+   相關紙本頁碼：435（3D Pipeline Stages）、455 起（Vertex Fetch）、604 起（Pixel）、636 起（Pixel Backend）。用來核對 CS/VF/VS/CLIP/SF/WM/Pixel Backend 的硬體責任；不是 D3D11 programming API。
+
+3. Intel Corporation, “2013 Intel® Core™ Processor Family (Formerly Haswell)” Developer Reference。
+   https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/intel-core-processor-2013.html
+   用途：Haswell graphics developer reference 與 PRM 文件索引。
+
+### 15.2 Mesa source 與維護狀態
+
+4. Mesa Project, “Amber Branch” documentation（未標示個人作者）。
+   https://docs.mesa3d.org/amber.html
+   用途：確認 Mesa 21.3 之後 i965 非-Gallium DRI driver 從主線移除、轉由 Amber branch 維護，以及 Intel 舊 GPU 應依硬體選擇 Crocus/Iris。這是維護狀態的重要限定。
+
+5. Mesa source, `include/pci_ids/i965_pci_ids.h`（單一個人作者未標示；來源碼檔案）。
+   https://github.com/grate-driver/mesa/blob/master/include/pci_ids/i965_pci_ids.h
+   用途：PCI ID 0x0A16 對應 HSW GT2 / HD Graphics 4400。實際目標機仍應讀取 PCI vendor/device ID，避免依行銷名稱誤判。
+
+6. Mesa i965 source, `brw_draw.c`（檔案標頭列 VMware, Inc. 著作權；未標示唯一個人作者）。
+   https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_draw.c
+   用途：`brw_draw_prims` draw path 和 Draw entry registration。
+
+7. Mesa i965 source, `brw_draw_upload.c`（檔案標頭列 VMware, Inc. 著作權；未標示唯一個人作者）。
+   https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_draw_upload.c
+   用途：`brw_prepare_vertices` 和 VS input attributes/vertex data preparation。
+
+8. Mesa i965 source, `genX_state_upload.c`（檔案標頭列 Intel Corporation © 2017；未標示唯一個人作者）。
+   https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/genX_state_upload.c
+   用途：Haswell/Gen7.5 state atoms、vertex buffer/element packets、push constants、URB/L3 state 的 driver-side 設定。
+
+9. Mesa i965 source, `gfx7_urb.c`（檔案標頭列 Intel Corporation © 2011；未標示唯一個人作者）。
+   https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/gfx7_urb.c
+   用途：Gen7/Haswell URB 配置演算法；本遊戲不應自行配置 URB。
+
+10. Mesa i965 source, `brw_batch.c`（檔案標頭列 VMware, Inc. 著作權；未標示唯一個人作者）。
+    https://chromium.googlesource.com/chromiumos/third_party/mesa/+/master/src/mesa/drivers/dri/i965/brw_batch.c
+    用途：driver batch command emission/submission 的實作參照。
+
+11. Mesa current Gallium Crocus draw implementation, `crocus_draw.c`。
+    https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c
+    用途：Haswell 舊世代 Mesa Gallium draw path 的補充參照；cgit 可見 source tree。i965 和 Crocus 是不同 driver 架構，不將函式逐一等同。
+
+### 15.3 Microsoft D3D11 / DXGI API 文件
+
+以下官方 Microsoft Learn 頁面未標示個人作者，發布者為 Microsoft。僅列本方案真正會呼叫或必須遵守的 API：
+
+12. “D3D11CreateDevice function”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice
+
+13. “IDXGIFactory2::CreateSwapChainForHwnd method”
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd
+
+14. “For best performance, use DXGI flip model” 及 “DXGI flip model”
+    https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model
+    https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-flip-model
+
+15. “IDXGISwapChain::Present method” 及 “IDXGISwapChain::ResizeBuffers method”
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers
+
+16. “ID3D11Device::CreateBuffer method” 及 “ID3D11Device::CreateInputLayout method”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createbuffer
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createinputlayout
+
+17. “D3D11_INPUT_ELEMENT_DESC structure”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_input_element_desc
+
+18. “ID3D11DeviceContext::Map method” 及 “How to: Use dynamic resources”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-map
+    https://learn.microsoft.com/en-us/windows/win32/direct3d11/how-to--use-dynamic-resources
+
+19. “ID3D11DeviceContext::IASetVertexBuffers method”、 “IASetIndexBuffer method” 及 “IASetInputLayout method”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-iasetvertexbuffers
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-iasetindexbuffer
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-iasetinputlayout
+
+20. “ID3D11DeviceContext::DrawIndexedInstanced method”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-drawindexedinstanced
+
+21. “ID3D11DeviceContext::OMSetRenderTargets method”、 “ClearRenderTargetView method” 及 “ClearDepthStencilView method”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-omsetrendertargets
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearrendertargetview
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cleardepthstencilview
+
+22. “D3D11_FEATURE_DATA_D3D11_OPTIONS structure”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_feature_data_d3d11_options
+
+23. “D3DCompile function”
+    https://learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dcompile
+
+24. “MsgWaitForMultipleObjectsEx function” 及 “QueryPerformanceCounter function”
+    https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-msgwaitformultipleobjectsex
+    https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter
+
+### 15.4 專案內優化索引
+
+25. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
+    https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
+    用途：作為 D3D11.1 API/capability/Map/query/synchronization 的索引，不把 solver、hosiery、compute 或材質專屬內容搬到 GL_snack。
+
 ## 15. 最終建議
 
 本次移植最重要的改變不是把 `glBegin(GL_POINTS)` 改成 D3D draw call，而是把資料模型和正確性重新建立：
@@ -905,4 +1255,4 @@ Renderer／Win32 integration 測試：
 - **平台：** 把 Win32、Game Core、D3D11 Renderer 分離，所有 GPU/Win32 資源都集中清理。
 - **部署：** 以 UCRT64 編譯，但在完全沒有 MSYS2 的 Windows 10/11 x64 環境驗證 DLL 依賴。
 
-建議依 Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5 實作。特別不要先做複雜的 3D 外觀，再回頭修碰撞；應先使無 GPU 的遊戲核心測試全部通過，再接上 renderer。
+建議依 Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5 實作，並依 11.1 的手寫檢查點逐步完成。不要先做複雜外觀，再回頭修碰撞；先使無 GPU 的遊戲核心測試全部通過，再接上 renderer。此專案的終點是外觀正確、低複雜度且可量測的 3D Snake，不是建立通用引擎或展示 D3D11.1 feature 清單。
