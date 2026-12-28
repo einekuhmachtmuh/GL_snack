@@ -238,13 +238,6 @@ GL_snack/
 | `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
 | `game_rng_next` | Private | `uint32_t (GameState *g)` | 使用 xorshift32：依序執行 `x ^= x << 13`、`x ^= x >> 17`、`x ^= x << 5`，將結果寫回 `rng_state` 並回傳；state 不可為 0 |
 | `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；以 `threshold = (uint32_t)(-bound) % bound` rejection sampling，重抽直到 `r >= threshold`，再回傳 `r % bound`；不可直接使用有 modulo bias 的 `rand()%bound` |
-
-PRNG 初始化與 berry 選擇：
-
-- `seed==0` 時替換成固定非零常數 `0x6D2B79F5`，避免 xorshift32 的全零吸收狀態。
-- 每次 PRNG 更新都使用 32-bit unsigned wraparound；不可對 signed integer 做 overflow。
-- `game_spawn_berry` 先計算空格總數 `empty_count`；若為 0 回傳 false；否則使用 `game_rng_bounded(g, empty_count)` 選第 k 個空格，再從 board index 0..944 掃描並選出第 k 個未佔用格。這使每個空格被選到的機率相同，最多掃描 945 格，只在生成 berry 時執行。
-
 | `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_step 或 game_reset 在完成 instance-list 變更後呼叫；game_init 直接設定為 1 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON`；不自行遞增 render_revision，由完成本 tick 的 caller 統一遞增 |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
@@ -262,6 +255,14 @@ PRNG 初始化與 berry 選擇：
 | `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |
 | `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
 | `window_proc` | Private callback | Win32 WndProc signature | 只處理訊息、更新 flags、轉交方向命令；不在 callback 中執行 game_step 或 GPU draw |
+
+PRNG 初始化與 berry 選擇：
+
+- `seed==0` 時替換成固定非零常數 `0x6D2B79F5`，避免 xorshift32 的全零吸收狀態。
+- 每次 PRNG 更新都使用 32-bit unsigned wraparound；不可對 signed integer 做 overflow。
+- `game_spawn_berry` 先計算空格總數 `empty_count`；若為 0 回傳 false；否則使用 `game_rng_bounded(g, empty_count)` 選第 k 個空格，再從 board index 0..944 掃描並選出第 k 個未佔用格。這使每個空格被選到的機率相同，最多掃描 945 格，只在生成 berry 時執行。
+
+
 
 Public 函式的前置條件、後置條件與失敗路徑，必須在 header 註解及測試中一致。
 
@@ -302,7 +303,7 @@ Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通
 
 - `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；不 include Windows/D3D headers。
 - `math3d.h`：只 include `<stdbool.h>`。
-- `renderer_d3d11.h`：先定義 `COBJMACROS`，再 include `<windows.h>`、`<d3d11_1.h>`、`<dxgi1_2.h>`、`<stdint.h>`、`<stdbool.h>`，最後 include `game.h` 和 `math3d.h`。此 header 定義 `CubeKind`、`CubeInstance`、`CubeVertex`、`BoardVertex`、`SceneConstants)、`Renderer`。
+- `renderer_d3d11.h`：先定義 `COBJMACROS`，再 include `<windows.h>`、`<d3d11_1.h>`、`<dxgi1_2.h>`、`<stdint.h>`、`<stdbool.h>`，最後 include `game.h` 和 `math3d.h`。此 header 定義 `CubeKind`、`CubeInstance`、`CubeVertex`、`BoardVertex`、`SceneConstants`、`Renderer`。
 - `main_win32.c` include `<windows.h>`、`<profileapi.h>`、`<stdint.h>`、`<stdbool.h>`、`game.h`、`renderer_d3d11.h`。不得 include HLSL source 作為 C header。
 - `d3dcompiler.h` 只由 `renderer_d3d11.c` include；runtime shader compile 在 Renderer 中執行，不讓 Game module 依賴 D3D compiler。
 
@@ -731,6 +732,22 @@ Device 與 DXGI 建立：
 
 ### 6.9 Renderer 結構與容量規格
 
+Cube instance types (must precede `Renderer`):
+
+```c
+typedef enum CubeKind {
+    CUBE_SNAKE = 1,
+    CUBE_BERRY = 2
+} CubeKind;
+
+typedef struct CubeInstance {
+    float center[3];
+    uint32_t kind;
+} CubeInstance; /* exactly 16 bytes */
+```
+
+`offsetof(CubeInstance, kind)==12`；以 `_Static_assert` 驗證。GPU ABI 使用獨立的 `uint32_t kind` 欄位，不直接上傳 C enum 欄位，以免依賴 compiler 對 enum size 的設定。
+
 CPU/HLSL 共用的 Scene constant buffer 唯一 layout：本節的 `CubeVertex`、`BoardVertex`、`CubeInstance`、`SceneConstants` 與 `Renderer`，依照本文指定次序共同構成 `renderer_d3d11.h` 的型別宣告；`CubeKind` 和 `CubeInstance` 必須先於 `Renderer` 宣告。
 
 
@@ -879,17 +896,7 @@ typedef struct Renderer {
 
 單一 instance layout：
 
-```c
-typedef enum CubeKind {
-    CUBE_SNAKE = 1,
-    CUBE_BERRY = 2
-} CubeKind;
-
-typedef struct CubeInstance {
-    float center[3];
-    uint32_t kind;
-} CubeInstance;
-```
+`CubeKind` 與 `CubeInstance` 的唯一 C ABI 定義位於 6.9 節，必須先於 `Renderer` 宣告。
 
 ABI 必須為 16-byte stride；`offsetof(CubeInstance, kind)==12`。這個 layout 不攜帶逐 instance scale/color，因蛇節尺寸和顏色相同，berry 也只有固定尺寸和顏色；VS/PS 依 kind 使用固定常數。若日後真的加入不同蛇節尺寸或方向 transform，先證明視覺需求，再一次擴充 ABI，不預先預留未使用欄位。
 
@@ -1417,9 +1424,10 @@ Renderer／Win32 integration 測試：
     https://mesa3d.org/
     用途：核對 Mesa Project 對 Crocus 的目前 driver 定位；其頁面說明 Crocus 支援 Intel Gen7 及更早世代。Haswell 的 Gen7.5 conditional code 另由 Crocus 原始碼核對。
 
-補充原始碼：Mesa Crocus `crocus_state.c`。
+補充原始碼：Mesa Crocus `crocus_state.c` 與 `crocus_context.h`。
     https://fossies.org/linux/mesa/src/gallium/drivers/crocus/crocus_state.c
-    用途：公開程式碼索引可見 `GFX_VERx10 == 75` 的分支；此證據用於確認 driver source 對 Gen7.5 有專用路徑，不代表所有 Haswell GPU 的效能或功能相同。
+    https://fossies.org/linux/mesa/src/gallium/drivers/crocus/crocus_context.h
+    用途：公開 source 中可核對 `GFX_VERx10 == 75` 分支、`pipe_context` draw callback 和 state upload helper 的宣告／實作責任；這是 source inspection，不代表所有 Haswell GPU 的效能或功能相同。
 
 ### 15.3 Microsoft D3D11 / DXGI API 文件
 
@@ -1519,7 +1527,7 @@ Renderer／Win32 integration 測試：
     https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-getadapter
     https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiobject-getparent
 
-33. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
+35. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
     用途：作為 D3D11.1 API/capability/Map/query/synchronization 的索引，不把 solver、hosiery、compute 或材質專屬內容搬到 GL_snack。
 
