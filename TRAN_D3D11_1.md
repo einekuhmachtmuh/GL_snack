@@ -166,7 +166,7 @@ typedef enum Direction {
 避免每個 tick 配置／釋放記憶體是合理的，但不能以指標鏈結或固定 200 節陣列取代完整容量與狀態管理。此遊戲的棋盤大小已知，最簡單且可靠的做法是：
 
 - 遊戲核心：靜態固定大小陣列、索引與 bitset。
-- Renderer：建立一次固定容量 GPU instance buffer；每幀以一次 WRITE_DISCARD Map/Unmap 更新完整 instance batch。
+- Renderer：建立一次固定容量 GPU instance buffer；只有 `render_revision` 改變時才以一次 WRITE_DISCARD Map/Unmap 更新完整 instance batch；重繪相同畫面時重用既有 instance data。
 - D3D11 COM 物件：只在 renderer 初始化、resize、shutdown 建立／釋放；不得每一節蛇身每一幀建立 COM object。
 - 不使用每 tick `malloc/free`，也不必使用全域指標鏈結串列。
 
@@ -237,7 +237,7 @@ GL_snack/
 | `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
 | `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |
 | `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
-| `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_init／完成 instance-list 變更的 game_step 呼叫 |
+| `game_mark_render_changed` | Private | `void (GameState *g)` | 將 `render_revision` 遞增一次並跳過 0；只由 game_step 在成功改變 instance list 後呼叫；game_init 直接設定為 1 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON`；不自行遞增 render_revision，由完成本 tick 的 caller 統一遞增 |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
 | `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
@@ -365,7 +365,8 @@ typedef struct GameState {
 8. 若不成長，清除舊 tail 的 occupancy bit。
 9. 推進 ring buffer head slot，寫入 nextCell，並設置該格 occupancy bit。
 10. 若成長，增加 length 與 score；再從目前所有空格生成 berry。若沒有空格，設 `GAME_WON` 並令 `has_berry = 0`。
-11. 最後檢查狀態不變量（至少在 Debug／測試版本）。
+11. 本 tick 已完成蛇節／berry 的所有 instance-list 變更後，若可見資料確實改變，呼叫一次 `game_mark_render_changed(g)`；若碰撞而未移動、暫停或只有 pending direction 改變，則不遞增。
+12. 最後檢查狀態不變量（至少在 Debug／測試版本）。
 
 重要邊界情況：
 
@@ -634,6 +635,8 @@ Device 與 DXGI 建立：
 1. Host 先將本幀應執行的固定 simulation ticks 完成；renderer 收到 const GameState。
 2. 若 `render_revision != uploaded_render_revision` 或 upload-valid flag 為 false，呼叫 `renderer_build_instances`，依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
 3. 只有在步驟 2 需要更新時，才呼叫 `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`，copy `instanceCount * sizeof(CubeInstance)` bytes，再 `Unmap`；成功後更新 uploaded revision。版本相同時不執行 Map/Unmap，直接使用 instance VB 原有內容。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
+
+注意：這個 revision gate 只跳過 CPU instance generation 與 GPU instance-buffer upload，不跳過 draw。flip-discard swap chain 的 back-buffer contents 不保證跨 Present 保留；每個有效 frame 仍須重畫 Board、DrawIndexedInstanced 並 Present。
 4. `OMSetRenderTargets(1,&RTV,DSV)`；`RSSetViewports(1,&viewport)`；`ClearRenderTargetView` 清 color；`ClearDepthStencilView` 清 depth（及需要時 stencil）。
 5. Board pass：`IASetInputLayout(boardLayout)`、`IASetVertexBuffers(0,1,&boardVB,&boardStride,&boardOffset)`、`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)`、`VSSetShader(boardVS)`、`PSSetShader(boardPS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`、`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`；呼叫 `Draw(4,0)`。Board/Cube 兩個 pass 都必須明確設定所需的 pipeline state，不得依賴上一幀殘留的 context state。
 6. Cube pass：`IASetInputLayout(cubeLayout)`；準備 `ID3D11Buffer *vertexBuffers[2]={cubeVB,instanceVB}`、`UINT strides[2]={24,16}`、`UINT offsets[2]={0,0}`，再呼叫 `IASetVertexBuffers(0,2,vertexBuffers,strides,offsets)`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；`VSSetShader(cubeVS)`、`PSSetShader(cubePS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`。
@@ -956,7 +959,7 @@ UCRT 是 Windows 10 及更新版本的作業系統元件；舊版 Windows 是否
 每次優化都要有 baseline 與候選版相同場景、相同解析度、相同同步設定、相同 adapter/driver 的比較。至少分開量測：
 
 - CPU game step：QPC 記錄平均、P95、最大值；測試短蛇與接近滿盤兩種狀態。
-- CPU render submission：instance generation、Map/copy/Unmap、state binding、draw submission 分開計時。
+- CPU render submission：instance generation、Map/copy/Unmap、state binding、draw submission 分開計時；另外記錄 revision unchanged 的 frame 數、revision change 次數、實際 Map 次數與 upload-skip 次數。
 - GPU pass：以 D3D11_QUERY_TIMESTAMP pair 包住 scene draw，並放在同一 D3D11_QUERY_TIMESTAMP_DISJOINT interval；用 Frequency 換算。Disjoint == TRUE 或 Frequency == 0 的樣本丟棄。
 - Query readback：用 query ring 延遲數個 frame 呼叫 GetData；S_FALSE 表示尚未 ready，保留 slot；禁止 busy-loop，也不要為取得 timing 每次呼叫 Flush。
 - Present/frame pacing：單獨記錄 CPU Present duration、frame interval、vsync 設定與視窗狀態。GPU scene duration 不等於整體 frame time/FPS。
