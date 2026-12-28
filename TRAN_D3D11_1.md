@@ -595,7 +595,7 @@ Constant buffer：
 
 ### 6.8 D3D11.1 Renderer 的精確建立與每幀呼叫順序
 
-以下列出實作者真正需要呼叫的 API；所有建立函式都要檢查 HRESULT，所有 context setter/draw 函式本身回傳 void，但仍須由 Debug Layer/InfoQueue 驗證其 binding 合法性。
+以下列出實作者真正需要呼叫的 API；所有建立函式都要檢查 HRESULT，所有 context setter/draw 函式本身回傳 void，但仍須由 Debug Layer/InfoQueue 驗證其 binding 合法性。本文以 COM method 名稱表示 D3D 呼叫；C source 使用 Windows headers 提供的 `COBJMACROS` 呼叫形式（例如 `ID3D11DeviceContext_Map(context,...)`），不可寫成 C++ 的 `context->Map(...)`。若不使用 COBJMACROS，必須在一個 C wrapper 中一致封裝對應 vtable 呼叫，不得在各 source file 混用 calling style。
 
 Device 與 DXGI 建立：
 
@@ -608,7 +608,7 @@ Device 與 DXGI 建立：
 固定 geometry 與 pipeline 建立：
 
 1. `ID3D11Device::CreateBuffer` 建立 cube VB/IB、board VB、instance VB、scene constant buffer。Static VB/IB 用 IMMUTABLE，建立時必須提供完整且有效的 `D3D11_SUBRESOURCE_DATA`；instance VB 用 DYNAMIC + CPU_ACCESS_WRITE；scene CB 用 DEFAULT。IMMUTABLE resource 建立後不得 Map 或 UpdateSubresource。
-2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `ID3D11Device::CreateVertexShader`、`ID3D11Device::CreatePixelShader`。`D3DCompile` 的 code blob 僅需保留至 shader objects 與 `CreateInputLayout` 完成，之後 Release。
+2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `ID3D11Device::CreateVertexShader`、`ID3D11Device::CreatePixelShader`。每個 shader 的 code blob 至少保留到對應 `Create*Shader` 和 `CreateInputLayout` 成功，之後 Release；compile failure 時保存 compiler error blob 文字並釋放兩個 blob。
 
 固定 shader entry points 與介面名稱：
 
@@ -629,8 +629,8 @@ Device 與 DXGI 建立：
 2. `renderer_build_instances` 依序呼叫 `game_snake_cell_at`，將 Cell 轉成 XZ world center；berry 存在時加到最後一筆。
 3. `ID3D11DeviceContext::Map(instanceVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`；只 copy `instanceCount * sizeof(CubeInstance)` bytes；`Unmap`。Map/Unmap 之間不得呼叫 draw、Present、GetData 或其他 immediate-context command。
 4. `OMSetRenderTargets(1,&RTV,DSV)`；`RSSetViewports(1,&viewport)`；`ClearRenderTargetView` 清 color；`ClearDepthStencilView` 清 depth（及需要時 stencil）。
-5. Board pass：`IASetInputLayout(boardLayout)`、`IASetVertexBuffers(0,1,&boardVB,&boardStride,&boardOffset)`、`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)`、`VSSetShader(boardVS)`、`PSSetShader(boardPS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；呼叫 `Draw(4,0)`。
-6. Cube pass：`IASetInputLayout(cubeLayout)`；`IASetVertexBuffers(0,2,{cubeVB,instanceVB},{24,16},{0,0})`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；`VSSetShader(cubeVS)`、`PSSetShader(cubePS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`。
+5. Board pass：`IASetInputLayout(boardLayout)`、`IASetVertexBuffers(0,1,&boardVB,&boardStride,&boardOffset)`、`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)`、`VSSetShader(boardVS)`、`PSSetShader(boardPS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`、`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`；呼叫 `Draw(4,0)`。Board/Cube 兩個 pass 都必須明確設定所需的 pipeline state，不得依賴上一幀殘留的 context state。
+6. Cube pass：`IASetInputLayout(cubeLayout)`；準備 `ID3D11Buffer *vertexBuffers[2]={cubeVB,instanceVB}`、`UINT strides[2]={24,16}`、`UINT offsets[2]={0,0}`，再呼叫 `IASetVertexBuffers(0,2,vertexBuffers,strides,offsets)`；`IASetIndexBuffer(cubeIB,DXGI_FORMAT_R16_UINT,0)`；`IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)`；`VSSetShader(cubeVS)`、`PSSetShader(cubePS)`、`VSSetConstantBuffers(0,1,&sceneCB)`、`PSSetConstantBuffers(0,1,&sceneCB)`；`RSSetState(rasterizerState)`、`OMSetDepthStencilState(depthState,0)`。
 7. 呼叫 `DrawIndexedInstanced(36, instanceCount, 0, 0, 0)`；同一個 cube mesh 被每筆 instance data 重複使用。
 8. 呼叫 `IDXGISwapChain::Present(1,0)`。若回傳 `DXGI_ERROR_DEVICE_REMOVED` 或 `DXGI_ERROR_DEVICE_RESET`，立即保存 Present HRESULT，並呼叫 `ID3D11Device::GetDeviceRemovedReason` 取得診斷原因；不要在每幀額外呼叫 `Flush`。
 9. Flip-model Present 後，下一幀開始前重新綁定當前 back-buffer RTV；不要假設 OM binding 仍指向相同 back buffer。
