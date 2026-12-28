@@ -716,7 +716,9 @@ Device 與 DXGI 建立：
 
 ### 6.9 Renderer 結構與容量規格
 
-CPU/HLSL 共用的 Scene constant buffer 唯一 layout：
+CPU/HLSL 共用的 Scene constant buffer 唯一 layout：本節的 `CubeVertex`、`BoardVertex`、`CubeInstance`、`SceneConstants` 與 `Renderer`，依照本文指定次序共同構成 `renderer_d3d11.h` 的型別宣告；`CubeKind` 和 `CubeInstance` 必須先於 `Renderer` 宣告。
+
+
 
 ```c
 typedef struct SceneConstants {
@@ -791,7 +793,6 @@ typedef struct Renderer {
     DXGI_ADAPTER_DESC adapter_desc;
     HRESULT last_hresult;
     bool initialized;
-    bool minimized;
 } Renderer;
 ```
 
@@ -817,7 +818,7 @@ typedef struct Renderer {
 | CPU staging | `CubeInstance cpu_instances[945]`、instance_count | Renderer 內固定容量，不配置 heap |
 | upload revision | `uint64_t uploaded_render_revision`、`bool upload_revision_valid` | Renderer 內保存上次成功上傳版本；初始化／buffer 重建後 valid=false |
 | diagnostics | actual Feature Level、adapter description、HRESULT、device-removed reason | init 時及錯誤時記錄 |
-| size/state | width、height、viewport、initialized/minimized flags | resize/WM_SIZE 更新 |
+| size/state | width、height、viewport、initialized flag | resize/WM_SIZE 更新；minimized 狀態由 App 管理 |
 
 `renderer_init` 若在第 k 個資源建立失敗，已建立的欄位必須能交給 `renderer_shutdown` 安全釋放；不得要求 caller 猜測初始化完成到哪一步。Renderer 的 bool/flags 不可取代 HRESULT 記錄。
 
@@ -851,7 +852,7 @@ typedef struct Renderer {
 
 ### 7.3 Mesh 與 instance data
 
-本方案只保留一種正式 instance layout，不再保留 8-byte compact layout 分支。945 筆、每筆 16 bytes，單幀最大 upload 為 15,120 bytes；對這個數量，省下約 7.5 KB 並不足以抵銷另一套 InputLayout、HLSL input signature、座標轉換路徑與 ABI 驗證成本。
+本方案只保留一種正式 instance layout，不再保留 8-byte compact layout 分支。945 筆、每筆 16 bytes，每次完整 instance-list upload 最大為 15,120 bytes；只有 revision 改變時才會傳輸這份資料。對這個數量，省下約 7.5 KB 並不足以抵銷另一套 InputLayout、HLSL input signature、座標轉換路徑與 ABI 驗證成本。
 
 靜態 cube mesh：
 
@@ -1380,7 +1381,7 @@ Renderer／Win32 integration 測試：
     用途：driver batch command emission/submission 的實作參照。
 
 11. Mesa current Gallium Crocus draw implementation, `crocus_draw.c`。
-    https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c
+    https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/crocus/crocus_draw.c?id=f3630548f1da904ec6c63b43ece7e68afdb8867e
     用途：Haswell 舊世代 Mesa Gallium draw path 的補充參照；cgit 可見 source tree。i965 和 Crocus 是不同 driver 架構，不將函式逐一等同。
 
 補充來源：Mesa Project, “Home — The Mesa 3D Graphics Library”（未標示個人作者）。
@@ -1481,6 +1482,13 @@ Renderer／Win32 integration 測試：
     https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-getdeviceremovedreason
 
 ### 15.4 專案內優化索引
+
+33. “ID3D11DeviceContext::Unmap method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-unmap
+
+34. “IDXGIDevice::GetAdapter method” 及 “IDXGIObject::GetParent method”：
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-getadapter
+    https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiobject-getparent
 
 33. `einekuhmachtmuh/silk`, `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`（repository documentation; no peer-review claim）。
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
