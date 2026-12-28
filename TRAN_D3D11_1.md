@@ -226,7 +226,7 @@ GL_snack/
 | 函式 | 可見性 | 參數／回傳 | 唯一責任及不變量 |
 |---|---|---|---|
 | `game_init` | Public | `void (GameState *g, uint32_t seed)` | 僅對未初始化的 GameState 使用；設定所有欄位、初始三節、occupancy、方向、分數、berry 與 PRNG；設定 `render_revision=1`；不得配置 heap |
-| `game_reset` | Public | `void (GameState *g, uint32_t seed)` | 只對已初始化 GameState 使用；重設全部遊戲欄位但保留版本序列，最後遞增 render_revision 一次，使 Renderer 必定重新上傳新的初始 instance list |
+| `game_reset` | Public | `void (GameState *g, uint32_t seed)` | 只對已初始化 GameState 使用；先保存 revision，再重設所有遊戲欄位，最後以舊 revision 呼叫 `game_mark_render_changed` 一次，使 Renderer 必定重新上傳新的初始 instance list |
 | `game_queue_direction` | Public | `bool (GameState *g, Direction d)` | 驗證 enum、反方向限制及單一 pending slot；成功只記錄輸入，不移動蛇 |
 | `game_step` | Public | `void (GameState *g)` | 一次且僅一次 simulation tick；依 4.3 的固定順序完成或拒絕移動 |
 | `game_snake_cell_at` | Public | `bool (const GameState *g, uint16_t from_head, Cell *out)` | 以 0 表示 head、length-1 表示 tail；越界回傳 false，不修改 state |
@@ -260,7 +260,70 @@ Public 函式的前置條件、後置條件與失敗路徑，必須在 header �
 
 `App` 僅定義於 `main_win32.c`，不放入 `game.h` 或 `renderer_d3d11.h`。至少保存：`HINSTANCE`、`HWND`、`HDC`、window-class registered flag、`GameState`、`Renderer`、QPC frequency/last counter/accumulator、running/minimized/renderer-initialized flags，以及退出碼。App 不擁有 Renderer 內部 COM pointer；它只呼叫 Renderer 公開介面。Renderer 不擁有 HWND/HDC；只在 init 收到 HWND 並在 swap chain 建立時使用。
 
+`App` 的欄位規格（定義在 `main_win32.c`，不是 public header）：
+
+```c
+typedef struct App {
+    HINSTANCE instance;
+    HWND hwnd;
+    HDC hdc;
+    ATOM window_class_atom;
+    GameState game;
+    Renderer renderer;
+    LARGE_INTEGER qpc_frequency;
+    LARGE_INTEGER qpc_previous;
+    uint64_t accumulator_qpc_ticks;
+    UINT pending_width;
+    UINT pending_height;
+    int exit_code;
+    bool running;
+    bool minimized;
+    bool resize_pending;
+    bool redraw_pending;
+    bool close_requested;
+    bool renderer_initialized;
+} App;
+```
+
+Window class name 和 title 使用固定 UTF-16 string constant，不需要在 App 重複保存兩份可變字串。Window procedure 透過 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 App pointer 設入 `GWLP_USERDATA`；後續訊息由 `GetWindowLongPtrW` 取回。不得從全域變數猜測目前 App instance。
+
+
+
 Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
+
+### 3.3 Math3d 型別與函式契約
+
+`math3d.h` 僅定義小型向量／矩陣操作，不引入通用 math library 或 SIMD abstraction：
+
+```c
+typedef struct Vec3 {
+    float x, y, z;
+} Vec3;
+
+typedef struct Mat4 {
+    float m[16];
+} Mat4;
+
+Vec3 math3d_add(Vec3 a, Vec3 b);
+Vec3 math3d_sub(Vec3 a, Vec3 b);
+float math3d_dot(Vec3 a, Vec3 b);
+Vec3 math3d_cross(Vec3 a, Vec3 b);
+bool math3d_normalize(Vec3 v, Vec3 *out);
+Mat4 math3d_identity(void);
+Mat4 math3d_mul(Mat4 a, Mat4 b);
+bool math3d_look_at_lh(Vec3 eye, Vec3 target, Vec3 up, Mat4 *out);
+bool math3d_ortho_lh(float width, float height,
+                     float near_z, float far_z, Mat4 *out);
+```
+
+矩陣 convention 固定如下，避免 CPU/HLSL 各自轉置：
+
+- `Mat4.m` 以 row-major 儲存；translation components 位於第 4 row（陣列 index 12、13、14）。
+- 使用 row vector：`clip = position * view * projection`；`math3d_mul(a,b)` 回傳一般矩陣乘積 `a*b`，故 view-projection = `math3d_mul(view, projection)`。
+- HLSL constant buffer 宣告 `row_major float4x4 view_proj`，Vertex Shader 使用 `mul(float4(position,1), view_proj)`；不得在上傳前再轉置一次。
+- `math3d_look_at_lh` 使用 Direct3D left-handed view convention；`math3d_ortho_lh` 使用 left-handed depth range [0,1]。兩者對零長度 look direction、up 與 forward 平行、width/height 非正、near/far 不合法時回傳 false，不產生 NaN matrix。
+- `math3d_normalize` 遇到接近零向量回傳 false；呼叫者必須處理，不可默默除以零。
+- Cube 不旋轉、不做 non-uniform scaling；法線直接使用 mesh normal。不得為此場景加入 general inverse-transpose matrix。
 
 ## 4. 遊戲核心重寫規格
 
@@ -346,9 +409,9 @@ typedef struct GameState {
 } GameState;
 ```
 
-這是概念結構；實作時可調整欄位寬度，但所有欄位必須有明確初始化。
+這是 `GameState` 的規範 layout；除非同步更新所有 ABI、函式契約與測試，否則不得任意改變欄位型別或語意。每個欄位在 `game_init`／`game_reset` 都必須明確設定。
 
-`render_revision` 是 instance list 的版本號，初次 game_init 設為非零值 1；game_reset 不歸零，而是重設蛇身／berry 後遞增既有版本。只有蛇節位置／長度或 berry 的存在／位置改變時才遞增；單純改方向 pending、暫停狀態或 tick counter 不遞增。每個成功提交的移動 tick 最多遞增一次，並涵蓋該 tick 內的 berry 更新。若日後新增會改變畫面內容的 GAME_OVER/GAME_WON overlay，該視覺狀態變更也必須遞增。Renderer 只比較版本號，不讀取或修改此欄位。使用 uint64_t；0 保留為「未初始化」標記，遞增溢位後跳過 0。
+`render_revision` 是 instance list 的版本號，初次 game_init 設為非零值 1；game_reset 不歸零，而是重設蛇身／berry 後遞增既有版本。 `game_reset` 必須先把舊 `render_revision` 保存到暫存值，再重設其他 GameState 欄位，最後恢復該版本並呼叫一次 `game_mark_render_changed`；不可先 `memset(g,0,sizeof(*g))` 再從 1 開始，否則可能與 Renderer 已上傳版本相同。只有蛇節位置／長度或 berry 的存在／位置改變時才遞增；單純改方向 pending、暫停狀態或 tick counter 不遞增。每個成功提交的移動 tick 最多遞增一次，並涵蓋該 tick 內的 berry 更新。若日後新增會改變畫面內容的 GAME_OVER/GAME_WON overlay，該視覺狀態變更也必須遞增。Renderer 只比較版本號，不讀取或修改此欄位。使用 uint64_t；0 保留為「未初始化」標記，遞增溢位後跳過 0。
 
 若隨機數 seed 需要重現測試，請把 PRNG state 放在 GameState 內，使用簡單、明確、固定寬度的 PRNG；不要讓測試依賴 C runtime 的全域 `rand()` 狀態。
 
