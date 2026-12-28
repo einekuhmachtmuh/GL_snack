@@ -1,7 +1,7 @@
 # GL_snack → Direct3D 11.1 移植與重寫方案
 
 > 狀態：手寫實作規格；本文定義資料結構、函式契約、D3D11 呼叫順序與驗收條件，不提供可直接取代實作者工作的完整程式實作。尚未實作遊戲重寫、編譯或實機測試。  
-> 本次重新評估基準：`main`，起始 HEAD `a255b1f17cbd3909d4bc502d5f7732f93e4d6a58`；僅重新評估碰撞幾何前提與相關 CPU 資料結構，不變更 renderer 實作。  
+> 本次規格重整基準：`main`，起始 HEAD `be7706aa26fb1a53ea3ab10037cf0d8eea2acd30`；本次只修改設計文件，不修改遊戲程式碼。  
 > 原始專案根目錄檔案：`README.md`、`snake.c`、`TRAN_D3D11_1.md`。  
 > 額外參考：`einekuhmachtmuh/silk` 的 `native-d3d11-stable-0.0:docs/D3D_11_1_OPT_GUIDE`，blob `7b922010f1f23183116b6767f65bd9d22f796e9c`。只採用與本遊戲 workload 相符的 API／量測原則，不移植該專案的 solver、hosiery 或其他專屬設計。  
 > 目標：以 MSYS2 UCRT64 / MinGW-w64 GCC 編譯 Windows x64 程式；以 D3D11 Feature Level 11_1 為首要目標；以固定格點模擬 2D 貪吃蛇，但以具厚度的 3D 蛇節呈現，使用俯瞰視角，berry 繼續使用立方體。
@@ -232,8 +232,8 @@ GL_snack/
 | `game_validate_invariants` | Test/Debug | `bool (const GameState *g)` | 全量核對 ring buffer、occupancy、相鄰性、berry 與長度；Release 不必每 tick 呼叫 |
 | `game_cell_in_bounds` | Private | `bool (Cell c)` | 檢查 0≤x<35、0≤z<27 |
 | `game_cell_index` | Private | `uint16_t (Cell c)` | 僅對已驗證格點回傳 z*35+x |
-| `game_occupancy_test/set/clear` | Private | 依讀寫操作收受 `GameState*` 和 `Cell` | 只讀寫 15 個 uint64_t word；不得接受未驗證座標 |
-| `game_rng_next`、`game_rng_bounded` | Private | 固定寬度 PRNG state | 不讀取全域 `rand()` 狀態；bounded 版本須避免模數偏差或記錄其可接受的簡化 |
+| `game_occupancy_test` | Private | `bool (const GameState *g, Cell c)` | 對已驗證 Cell 回傳 bit 狀態，不修改 g |\n| `game_occupancy_set` | Private | `void (GameState *g, Cell c)` | 設定對應 bit；只在 c 已通過 bounds check 後呼叫 |\n| `game_occupancy_clear` | Private | `void (GameState *g, Cell c)` | 清除對應 bit；呼叫前必須證明該格正被佔用 |
+| `game_rng_next` | Private | `uint32_t (GameState *g)` | 推進 `rng_state` 並回傳下一個 32-bit 值；固定演算法，測試可重現 |\n| `game_rng_bounded` | Private | `uint32_t (GameState *g, uint32_t bound)` | `bound>0`；使用 rejection sampling 或明確記錄 modulo bias，不接受 bound=0 |
 | `game_spawn_berry` | Private | `bool (GameState *g)` | 只在空格中選 berry；無空格回傳 false，由 caller 設 `GAME_WON` |
 | `renderer_init` | Public | `HRESULT (Renderer *r, HWND hwnd, UINT width, UINT height, bool require_11_1)` | 建立 device、swap chain、size resources、fixed pipeline 與 buffers；失敗保留可安全 shutdown 的狀態 |
 | `renderer_resize` | Public | `HRESULT (Renderer *r, UINT width, UINT height)` | 只重建 back buffer RTV、depth texture/DSV 與 viewport/projection；0 尺寸回報 S_FALSE 或由 host 暫停呼叫 |
@@ -246,7 +246,7 @@ GL_snack/
 | `renderer_create_geometry` | Private | `HRESULT (Renderer *r)` | 建立不可變 board/cube VB/IB 及固定容量 dynamic instance VB |
 | `renderer_build_instances` | Private | `bool (Renderer *r, const GameState *g)` | 按 head→tail 順序寫 CPU instance array；不得變更 GameState |
 | `renderer_upload_instances` | Private | `HRESULT (Renderer *r)` | 每次 render 最多一次 WRITE_DISCARD Map、連續 copy、Unmap |
-| `app_init/run/shutdown` | Public to WinMain | 由 `App*` 收受 | 統一 Win32、Game、Renderer 啟動／執行／關閉順序；shutdown 可重複呼叫 |
+| `app_init` | Public to WinMain | `bool (App *a, HINSTANCE instance, int show_cmd)` | 註冊 class、建立 HWND、初始化 Game/Renderer；失敗時呼叫 app_shutdown |\n| `app_run` | Public to WinMain | `int (App *a)` | 執行 message/QPC loop；WM_QUIT 後回傳 exit code |\n| `app_shutdown` | Public to WinMain | `void (App *a)` | 停止 loop、renderer_shutdown、釋放 DC、DestroyWindow、UnregisterClass；可重複呼叫 |
 | `window_proc` | Private callback | Win32 WndProc signature | 只處理訊息、更新 flags、轉交方向命令；不在 callback 中執行 game_step 或 GPU draw |
 
 Public 函式的前置條件、後置條件與失敗路徑，必須在 header 註解及測試中一致。Private 函式不可直接被 Win32 host 呼叫。不要為單一遊戲增加通用 allocator、job system、scene graph、ECS 或 resource cache。
@@ -591,7 +591,16 @@ Device 與 DXGI 建立：
 
 1. `ID3D11Device::CreateBuffer` 建立 cube VB/IB、board VB、instance VB、scene constant buffer。Static VB/IB 用 IMMUTABLE；instance VB 用 DYNAMIC + CPU_ACCESS_WRITE；scene CB 用 DEFAULT。
 2. `D3DCompile` 編譯 board/cube 的 VS/PS entry point；依序呼叫 `CreateVertexShader`、`CreatePixelShader`。`D3DCompile` 的 code blob 僅需保留至 Create*Shader 與 CreateInputLayout 完成，之後 Release。
-3. `CreateInputLayout` 分別建立 board layout 和 cube layout；signature 必須與各自 VS bytecode 相符。
+
+固定 shader entry points 與介面名稱：
+
+- Board：`board_vs_main` / `board_ps_main`，profiles `vs_5_0` / `ps_5_0`；input 為 POSITION0 float3、TEXCOORD0 float2，output 為 SV_POSITION、board UV。
+- Cube：`cube_vs_main` / `cube_ps_main`，profiles `vs_5_0` / `ps_5_0`；input 為 POSITION0 float3、NORMAL0 float3、INSTANCECENTER0 float3、INSTANCEKIND0 uint；VS output 為 SV_POSITION、world normal、`nointerpolation uint kind`。
+- Board PS 只計算 UV checker/grid color；Cube PS 只計算 kind-selected base color × ambient/diffuse light，alpha 固定 1。
+- 所有 PS 都不使用 texture sampler；首版不建立 SRV、SamplerState、BlendState 或 shader resource texture。
+
+
+3. `CreateInputLayout` 分別建立 board layout 和 cube layout；signature 必須與各自 VS bytecode 相符。 Board layout 的 POSITION0 為 `DXGI_FORMAT_R32G32B32_FLOAT` offset 0，TEXCOORD0 為 `DXGI_FORMAT_R32G32_FLOAT` offset 12，slot 0 stride 20；cube layout 採 7.3 表格的兩個 slot。
 4. `CreateRasterizerState` 建立 back-face culling、solid fill、depth clip enabled 狀態；`CreateDepthStencilState` 設 depth enable/write、比較函式 LESS 或 LESS_EQUAL。第一版全部 opaque，不建立 BlendState、不開 alpha blending。
 5. `CreateTexture2D` 建立 depth texture；`CreateDepthStencilView` 建立 DSV；swap chain `GetBuffer(0)` 後用 `CreateRenderTargetView` 建立 RTV。
 6. Scene CB 先由 `UpdateSubresource` 寫入 camera/light/color constants；只有 camera、projection 或視覺參數改變時才更新，不逐 instance 更新 constant buffer。
@@ -611,6 +620,23 @@ Device 與 DXGI 建立：
 每幀固定只有 Board 一次 draw + Cube 一次 instanced draw。除 shader/resource 初始化、resize、Debug 診斷和 profiling 外，正常 render path 不產生其他 resource、query 或 COM object。
 
 ### 6.9 Renderer 結構與容量規格
+
+CPU/HLSL 共用的 Scene constant buffer 唯一 layout：
+
+```c
+typedef struct SceneConstants {
+    float view_proj[16];   /* 64 bytes: row-major matrix */
+    float light_dir[4];   /* 16 bytes */
+    float ambient[4];     /* 16 bytes */
+    float diffuse[4];     /* 16 bytes */
+    float snake_color[4]; /* 16 bytes */
+    float berry_color[4]; /* 16 bytes */
+} SceneConstants;         /* exactly 144 bytes */
+```
+
+`sizeof(SceneConstants)==144`，各 float4 欄位 offset 為 64、80、96、112、128 bytes；C 使用 `sizeof`、`offsetof`、`_Static_assert` 驗證。HLSL 對應 `cbuffer SceneCB : register(b0)`，宣告 `row_major float4x4 view_proj` 及相同次序的五個 float4。Buffer 使用 `D3D11_BIND_CONSTANT_BUFFER`、`D3D11_USAGE_DEFAULT`、ByteWidth=144，只有 camera/lighting/color 變更時才呼叫 `UpdateSubresource`。禁止在 HLSL 與 C 兩邊各自再轉置矩陣。
+
+
 
 `Renderer` 是所有 GPU COM reference 的唯一 owner，至少包含：
 
@@ -710,7 +736,7 @@ Instance count = `snake.length + (has_berry ? 1 : 0)`，必須不大於 945。CP
 
 先採用最簡化的 VS/PS：
 
-- VS：將 cube vertex 乘上由 instance kind 決定的固定 scale，再平移到 instance center；再乘 view-projection matrix；將法線轉到需要的座標系。若採 8-byte compact layout，VS 先將 uint 格點座標轉成 world center。
+- VS：讀取 `POSITION`、`NORMAL`、`INSTANCECENTER`、`INSTANCEKIND`；依 kind 使用固定 snake/berry 尺寸，先縮放 local position，再加 instance center，最後以 row-vector × row-major view-projection 轉成 clip position。Cube 不旋轉，因此 normal 不需要 general inverse-transpose matrix。
 - PS：以 instance kind 選擇固定的 snake／berry 顏色，乘上一個 ambient + directional diffuse lighting。
 - 不需要 texture、normal map、shadow map、geometry shader、tessellation 或 deferred rendering。
 - 啟用 depth test；初期不必啟用 blending。
@@ -1009,7 +1035,7 @@ Haswell PRM 將 Command Stream、Vertex Fetch、Vertex Shader、CLIP、SF、WM �
 
 - 建立固定 cube vertex/index buffer 與固定 pipeline states。
 - 建立最大容量為 945 instances 的 dynamic instance buffer。蛇節數與 berry instance 的總和不會超過棋盤格數；滿盤時沒有 berry。
-- 先採 16-byte instance baseline；8-byte grid-coordinate layout 僅作量測候選。
+- 採唯一 16-byte `CubeInstance` layout；不建立 8-byte compact 變體。
 - 每幀只 Map WRITE_DISCARD 一次，寫入所有蛇節與 berry，再一次 Unmap。
 - 由 GameState 產生 snake + berry instance data。
 - 加入 depth test、法線、簡單 directional lighting、orthographic top-down camera。
@@ -1134,6 +1160,10 @@ Renderer／Win32 integration 測試：
 
 ## 15. Haswell / Mesa / D3D11 參考資料與來源範圍
 
+來源版本說明：i965 source links 指向公開可讀的 ChromiumOS Mesa mirror；個別檔案的 master snapshot 不代表 Mesa 主線仍包含 i965。i965 主線移除與 Amber maintenance 狀態以 Mesa 官方 Amber 文件為準。
+
+
+
 下列來源已逐一核對存在與頁面／檔案標題。官方 API 文件作者欄未標示個人作者者，明確記為「未標示個人作者；發布者 Microsoft」。Mesa source 檔的著作權標頭通常列出 copyright holder 而非唯一作者，不據此猜測單一作者。本文沒有複製非中文原文段落。
 
 ### 15.1 Intel 硬體與 Haswell PRM
@@ -1242,7 +1272,7 @@ Renderer／Win32 integration 測試：
     https://github.com/einekuhmachtmuh/silk/blob/native-d3d11-stable-0.0/docs/D3D_11_1_OPT_GUIDE
     用途：作為 D3D11.1 API/capability/Map/query/synchronization 的索引，不把 solver、hosiery、compute 或材質專屬內容搬到 GL_snack。
 
-## 15. 最終建議
+## 16. 最終建議
 
 本次移植最重要的改變不是把 `glBegin(GL_POINTS)` 改成 D3D draw call，而是把資料模型和正確性重新建立：
 
