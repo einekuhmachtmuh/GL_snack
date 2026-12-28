@@ -40,7 +40,7 @@
 
 ### 1.4 Nginx bit-field 參考的適用範圍
 
-Nginx 的 `ngx_http_core_module.h` 確實使用 `unsigned flag:1`、`unsigned flag:2` 等 bit-field 壓縮設定旗標。這證明 C bit-field 可用於特定 compiler/ABI 下的內部旗標；不代表它適合用來定義跨 compiler、可逐 byte 驗證的棋盤格式。
+Nginx 的 `ngx_http_core_module.h` 確實使用 `unsigned set:1`、`unsigned so_keepalive:2`、`unsigned gzip_disable_msie6:2` 等 bit-field 壓縮設定旗標。這證明 C bit-field 可用於特定 compiler/ABI 下的內部旗標；不代表它適合用來定義跨 compiler、可逐 byte 驗證的棋盤格式。
 
 C bit-field 的 allocation unit、bit ordering、alignment 等並非可由程式可攜地指定。本專案目標是 MSYS2 UCRT64，但仍沒有理由讓核心資料 layout 依賴 bit-field ABI。故採用 `uint8_t board[(BOARD_CELLS+3)/4]`，自行定義每個 cell 的 bit offset。參考來源列於第 14 節。
 
