@@ -515,14 +515,14 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 | Message | 責任 |
 |---|---|
 | WM_NCCREATE | 綁定 App pointer |
-| WM_SIZE | 記錄 pending width/height；不在 callback 內重建 DXGI resources |
+| WM_SIZE | `wParam==SIZE_MINIMIZED` 時設 minimized；否則清 minimized、保存非零 client width/height 並設 resize_pending；不在 callback 內重建 DXGI resources |
 | WM_KEYDOWN | 方向鍵交給 game_queue_direction；Space 在非終局狀態切換 GAME_RUNNING/GAME_PAUSED；R 在 GAME_OVER/GAME_WON 時 reset |
 | WM_PAINT | BeginPaint/EndPaint；設定 `redraw_pending`；由主 loop 呼叫 renderer_render |
 | WM_CLOSE | 設定 `close_requested=true` 並回傳 0；由主 loop 結束後統一 shutdown |
 | WM_DESTROY | PostQuitMessage |
 | WM_NCDESTROY | 清除 GWLP_USERDATA |
 
-Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat，避免按住 Space 反覆切換狀態。切換為 GAME_PAUSED/GAME_RUNNING 時同步清零 accumulator 並重設 qpc_previous。R 成功 reset 後設定 `redraw_pending=true`。WM_SIZE 只保存 client width/height 與 resize flag；非零尺寸的 resize 由主 loop 執行。
+Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat，避免按住 Space 反覆切換狀態。切換為 GAME_PAUSED/GAME_RUNNING 時同步清零 accumulator 並重設 qpc_previous。R 成功 reset 後設定 `redraw_pending=true`。WM_SIZE 若為 SIZE_MINIMIZED 不要求 resize；其他情況只保存非零 client width/height 與 resize flag，非零尺寸 resize 由主 loop 執行。renderer_resize 成功後設定 redraw_pending=true；失敗則保留原始 HRESULT 並進入明確錯誤處理。
 
 不得在 WndProc 內呼叫 game_step、Map、Draw、Present 或 ResizeBuffers。
 
@@ -532,7 +532,7 @@ Space 只在第一次 key-down 生效；以 `lParam` bit 30 排除 auto-repeat�
 |---|---|---|
 | app_init | bool(App*, HINSTANCE, int show_cmd) | 要求 App 初始為全零狀態；RegisterClassExW、CreateWindowExW（以 lpParam 傳入 App）、取得 client rect、初始化 QPC/seed、game_init、renderer_init、ShowWindow；任一步驟失敗都走 app_shutdown |
 | app_run | int(App*) | message-aware QPC loop；執行固定 simulation ticks、處理 pending resize、只在 redraw_pending 時呼叫 renderer_render；處理 WM_QUIT/close_requested |
-| app_shutdown | void(App*) | idempotent；停止 loop、無條件呼叫可安全處理全零物件的 renderer_shutdown、DestroyWindow、UnregisterClassW |
+| app_shutdown | void(App*) | idempotent；停止 loop、無條件呼叫可安全處理全零物件的 renderer_shutdown；僅在 hwnd!=NULL 時 DestroyWindow、僅在 window_class_atom!=0 時 UnregisterClassW，並清空欄位 |
 | window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
 | wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 先宣告 `App app = {0};`，呼叫 app_init/app_run/app_shutdown，回傳 exit code |
 
@@ -674,13 +674,13 @@ Cube VS 以 center 平移靜態 cube vertex，再乘 view_proj；normal 不需 i
 1. Host 完成本 frame 應執行的固定 simulation ticks。
 2. renderer_render 收到 const GameState。
 3. 若 revision 改變或 upload invalid，呼叫 game_snake_copy_cells 將 tail→head cells 展開，轉為 CubeInstance：除最後一節外全部設為 CUBE_BODY，最後一節設為 CUBE_HEAD（length==1 時唯一一節就是 head）；最後附加 CUBE_BERRY instance（若存在）。
-4. 對 instance VB Map(WRITE_DISCARD)，copy instance_count × 16 bytes，Unmap；成功後更新 uploaded revision。
+4. 只有第 3 步判定需要上傳時，才對 instance VB Map(WRITE_DISCARD)、copy `instance_count × 16` bytes、Unmap；全部完成後才更新 uploaded revision。revision 未改變且 upload_valid 時，不 Map/Unmap。
 5. OMSetRenderTargets；RSSetViewports；ClearRenderTargetView；ClearDepthStencilView。
 6. Board pass：IASetInputLayout、IASetVertexBuffers、IASetPrimitiveTopology(TRIANGLESTRIP)、VSSetShader、PSSetShader、VS/PSSetConstantBuffers、RSSetState、OMSetDepthStencilState、Draw(4,0)。
 7. Cube pass：IASetInputLayout、IASetVertexBuffers(slot0/slot1)、IASetIndexBuffer(R16_UINT)、IASetPrimitiveTopology(TRIANGLELIST)、VSSetShader、PSSetShader、VS/PSSetConstantBuffers、RSSetState、OMSetDepthStencilState。
 8. DrawIndexedInstanced(36, instance_count, 0, 0, 0)。
 9. Present(1,0)。
-10. 若 Present 回傳 DXGI_ERROR_DEVICE_REMOVED/RESET，記錄原始 HRESULT，呼叫 GetDeviceRemovedReason；進入明確 device-lost shutdown/recreate path。
+10. 若 renderer_render 成功（包括 Present 成功），host 才清除 `redraw_pending`；Map／draw／Present 任一步驟失敗都保留 redraw_pending 並回傳原始 HRESULT。若 Present 回傳 DXGI_ERROR_DEVICE_REMOVED/RESET，記錄原始 HRESULT，呼叫 GetDeviceRemovedReason；進入明確 device-lost shutdown/recreate path。
 
 每個有效 frame 固定兩個 draw calls：Board 一次、cube instanced draw 一次。revision gate 只跳過 CPU instance expansion 和 GPU instance upload，不跳過 draw；flip-discard back buffer 不保證跨 Present 保留內容。
 
@@ -929,7 +929,7 @@ bool math3d_ortho_lh(float width, float height, float near_z, float far_z, Mat4 
 - row-vector convention：clip = position * view * projection。
 - HLSL 使用 row_major float4x4，mul(float4(position,1), matrix)。
 - left-handed view/projection，D3D depth range [0,1]。
-- normalize 零向量、look_at 平行 up/forward、非法 near/far、非正 width/height 必須回傳 false，不產生 NaN。
+- `out==NULL`、零向量 normalize、look_at 平行 up/forward、輸入含 NaN/Inf、非法 near/far、非正 width/height 必須回傳 false，不產生 NaN/Inf。
 - 不為無旋轉/無非均勻縮放的 cube 加入 general inverse-transpose matrix。
 
 ### 10.4 UCRT64 build
@@ -1013,7 +1013,7 @@ Runtime shader compile 固定採用 `D3DCompileFromFile` 載入 `shaders/snake.h
 - 實際 Feature Level、adapter description 有 log；若新增 11.1-only method，另測對應 interface QI 與 capability gate。
 - strict 11_1 與 explicit 11_0 compatibility mode 行為正確。
 - shader compile、CreateInputLayout、buffer creation 失敗均可安全 shutdown。
-- instance count 不超過 945；stride、offset、semantic、format 與 HLSL signature 一致。
+- instance count 不超過 945；stride、offset、semantic、format 與 HLSL signature 一致。head/body/berry 各自產生正確 CubeKind；head grey、body white、berry red。
 - 每 frame 只有 Board Draw(4,0) 和 Cube DrawIndexedInstanced(36,count,0,0,0)；head/body/berry 顏色由 instance kind 選擇，不增加 draw call。
 - revision 不變時 Map 次數為 0；revision 改變後下一次 render Map/Unmap 各一次。
 - renderer/device recreate 使 upload_valid=false；resize 不重建 instance VB。
