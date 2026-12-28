@@ -547,7 +547,7 @@ Renderer 必須可在所有初始化階段安全清理：`App` 以 `{0}` 初始�
 Feature Level 與 COM interface version 不同：
 
 - D3D11CreateDevice 回傳實際 D3D_FEATURE_LEVEL、ID3D11Device、immediate context。
-- 需要 D3D11.1 methods 時，另以 QueryInterface 取得 ID3D11Device1/ID3D11DeviceContext1。
+- 只有確定要呼叫 11.1-only methods 時才 QueryInterface 取得 ID3D11Device1/ID3D11DeviceContext1；目前 baseline 不呼叫這些 methods，因此不取得、不保存這兩個 interface。
 - 不能因取得 Feature Level 11_1 就假定所有 optional 11.1 capability 都存在。
 - 先查 D3D11_FEATURE_D3D11_OPTIONS；只記錄本專案實際可能用到的 flags。
 
@@ -555,7 +555,7 @@ Feature Level 與 COM interface version 不同：
 
 首選 hardware device。傳入固定 candidate list `{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0}`，並檢查 `D3D11CreateDevice` 成功回傳的實際 feature level。成功回傳 11_0 時，只有明確啟用 compatibility mode 才接受；strict mode 必須釋放已建立資源並回報不支援。目標 OS 是 Windows 10/11，因此 `E_INVALIDARG` 不可被當成一般「硬體不支援 11_1」訊號，也不應無條件重試 11_0；Microsoft 文件指出此錯誤與 11.1 runtime 不存在等參數／runtime 條件有關。若日後擴大支援舊 runtime，須另設明確 OS/runtime 相容路徑，不得混入目前 Windows 10/11 路徑。
 
-成功建立後以 `QueryInterface` 取得 `ID3D11Device1` 與 `ID3D11DeviceContext1`；本專案的 Windows 10/11 基準要求兩者均可取得。Feature Level 11_0 compatibility mode 只放寬硬體 feature level，不代表略過 D3D11.1 interface check。WARP 只能作 software diagnostic，不得記錄為硬體 11_1。
+目前 renderer 的 resource creation、Map/Unmap、Draw、Present 與 CheckFeatureSupport 都使用 `ID3D11Device`／`ID3D11DeviceContext` 基礎介面，不需要 `ID3D11Device1`／`ID3D11DeviceContext1`，故 baseline 不做這兩項 QueryInterface。若日後經 profiling 決定採用某個 11.1-only method，才在該 feature path 中 QI、檢查對應 capability，並在失敗時回退至已定義的 base-interface path。Feature Level 11_0 compatibility mode 只放寬硬體 feature level；WARP 只能作 software diagnostic，不得記錄為硬體 11_1。
 
 ### 7.3 Swap chain 與 size resources
 
@@ -717,9 +717,7 @@ typedef struct CubeInstance {
 ```c
 typedef struct Renderer {
     ID3D11Device *device;
-    ID3D11Device1 *device1;
     ID3D11DeviceContext *context;
-    ID3D11DeviceContext1 *context1;
     IDXGISwapChain1 *swap_chain;
 
     ID3D11RenderTargetView *rtv;
@@ -762,7 +760,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_resize | HRESULT(Renderer*, UINT, UINT) | 只重建 size-dependent resources |
 | renderer_render | HRESULT(Renderer*, const GameState*) | revision gate upload；每有效 frame draw + Present |
 | renderer_shutdown | void(Renderer*) | 可重複呼叫；解除 binding、Release 所有 owned COM pointers、清 NULL |
-| renderer_create_device | private HRESULT(Renderer*, bool) | D3D11CreateDevice、feature level、QI、adapter query |
+| renderer_create_device | private HRESULT(Renderer*, bool) | D3D11CreateDevice、實際 feature level、adapter query |
 | renderer_create_swap_chain | private HRESULT(Renderer*, HWND) | CreateSwapChainForHwnd |
 | renderer_create_size_resources | private HRESULT(Renderer*, UINT, UINT) | RTV/depth/DSV/viewport |
 | renderer_create_geometry | private HRESULT(Renderer*) | immutable VB/IB、dynamic instance VB |
@@ -771,7 +769,7 @@ Renderer 不擁有 HWND/HDC；只在初始化時使用 HWND 建立 swap chain。
 | renderer_upload_instances | private HRESULT(Renderer*) | 一次 WRITE_DISCARD Map/copy/Unmap |
 | renderer_release_size_resources | private void(Renderer*) | 解除 back-buffer binding 並釋放 RTV/DSV/depth |
 
-純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，並明確傳入 IID 與 `(void **)&typed_pointer`，例如 `ID3D11Device_QueryInterface(device, &IID_ID3D11Device1, (void **)&device1)`；不得依賴 `__uuidof`。Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)` 或使用 `ComPtr`；本專案也不採 `IID_PPV_ARGS`，統一使用顯式 IID，避免隱含編譯器／UUID helper 需求。普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
+純 C COM 呼叫固定使用 MinGW-w64 headers 提供的 `COBJMACROS`：在第一次 include `d3d11.h`、`d3d11_1.h`、`dxgi*.h`、`d3dcompiler.h` 前定義 `COBJMACROS`，並以 `ID3D11Device_CreateBuffer(device, ...)`、`ID3D11DeviceContext_Map(context, (ID3D11Resource *)buffer, ...)`、`ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, ...)`、`IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, ...)` 等 C macro 呼叫 vtable。`ID3D11Buffer *` 傳入要求 `ID3D11Resource *` 的參數時須明確 cast；`CreateSwapChainForHwnd` 的 device 參數同樣須轉成 `IUnknown *`。QueryInterface 使用對應 interface 的 `*_QueryInterface` macro，並明確傳入 IID 與 `(void **)&typed_pointer`，例如 `ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device)`；不得依賴 `__uuidof`。Release 使用該 interface 的 `*_Release` macro。不得寫 C++ 的 `context->Map(...)` 或使用 `ComPtr`；本專案也不採 `IID_PPV_ARGS`，統一使用顯式 IID，避免隱含編譯器／UUID helper 需求。普通 C struct 的 `p->field` 存取不受此限制。所有 HRESULT 都要保存並記錄，不可只轉成 bool。
 
 ---
 
@@ -861,7 +859,7 @@ Present(1,0) 的同步與 DWM/display scheduling 可能主導使用者看到的 
 
 ### 9.4 Capability 與 profiling
 
-取得 ID3D11Device1/Context1 後，以 CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS) 記錄必要欄位。只記錄，不因 TRUE 就新增無用路徑。
+以 `ID3D11Device_CheckFeatureSupport` 查詢 `D3D11_FEATURE_D3D11_OPTIONS` 的相關欄位。這個查詢使用 `ID3D11Device` base interface；只記錄 capability，不因 TRUE 就新增無用路徑。
 
 CPU 使用 QPC 分開量測 game_step、run chain expansion、instance upload、draw submission、Present duration。GPU 使用 timestamp pair，必須位於同一 timestamp-disjoint interval；disjoint 或 frequency=0 的樣本丟棄。GetData 回傳 S_FALSE 時延後數 frame 再查，不 busy-wait、不每 frame Flush。
 
@@ -1011,7 +1009,7 @@ Runtime shader compile 固定採用 `D3DCompileFromFile` 載入 `shaders/snake.h
 
 ### 11.7 Renderer tests
 
-- 實際 Feature Level、D3D11.1 interfaces、adapter description 有 log。
+- 實際 Feature Level、adapter description 有 log；若新增 11.1-only method，另測對應 interface QI 與 capability gate。
 - strict 11_1 與 explicit 11_0 compatibility mode 行為正確。
 - shader compile、CreateInputLayout、buffer creation 失敗均可安全 shutdown。
 - instance count 不超過 945；stride、offset、semantic、format 與 HLSL signature 一致。
