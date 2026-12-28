@@ -216,9 +216,9 @@ enum {
 - bits 12..15：保留，必須為 0。
 
 ```c
-static uint16_t run_encode(Direction d, uint16_t steps);
-static Direction run_decode_direction(uint16_t code);
-static uint16_t run_decode_steps(uint16_t code);
+static uint16_t game_run_encode(Direction direction, uint16_t steps);
+static Direction game_run_decode_direction(uint16_t code);
+static uint16_t game_run_decode_steps(uint16_t code);
 ```
 
 不要宣告 `unsigned direction:2; unsigned steps:10;` 作為儲存格式；以整數 shift/mask 定義 code，讓 layout 不依賴 C bit-field allocation rules。
@@ -360,9 +360,9 @@ bool game_validate_invariants(const GameState *g);
 | `game_board_get` | 取得 2-bit cell state |
 | `game_board_set` | 設定 2-bit cell state |
 | `game_direction_opposite` | 回傳反方向 |
-| `game_run_encode` | 驗證 direction/steps 後將 2-bit direction 與 10-bit steps 編入 uint16_t；非法輸入回報失敗 |
-| `game_run_decode_direction` | 從有效 run code 取 bits 10..11 |
-| `game_run_decode_steps` | 從有效 run code 取 bits 0..9 |
+| `game_run_encode` | 前置條件 direction∈[0,3]、1<=steps<=944；回傳 `(direction<<10)|steps` |
+| `game_run_decode_direction` | 前置條件 code 通過 run invariant；回傳 bits 10..11 |
+| `game_run_decode_steps` | 前置條件 code 通過 run invariant；回傳 bits 0..9 |
 | `game_cell_step` | 依 Direction 對 Cell 加減一格；檢查邊界後才寫入 out，越界回傳 false，不得讓 uint8_t wraparound |
 | `game_run_append_head` | 將新 head edge 合併到最新 run 或新增 run |
 | `game_run_remove_tail_edge` | tail 前進一格並縮短／移除 oldest run |
@@ -518,6 +518,16 @@ Window procedure 使用 `WM_NCCREATE` 的 `CREATESTRUCTW::lpCreateParams` 將 Ap
 | WM_NCDESTROY | 清除 GWLP_USERDATA |
 
 不得在 WndProc 內呼叫 game_step、Map、Draw、Present 或 ResizeBuffers。
+
+### 6.4 App functions
+
+| 函式 | 介面 | 契約 |
+|---|---|---|
+| app_init | bool(App*, HINSTANCE, int show_cmd) | RegisterClassExW、CreateWindowExW、game_init、renderer_init；任一步驟失敗都走 app_shutdown |
+| app_run | int(App*) | message-aware QPC loop；執行固定 simulation ticks、處理 pending resize、呼叫 renderer_render |
+| app_shutdown | void(App*) | idempotent；停止 loop、renderer_shutdown、DestroyWindow、UnregisterClassW |
+| window_proc | static LRESULT CALLBACK(HWND, UINT, WPARAM, LPARAM) | 只轉交輸入、pause/restart、記錄 resize/close flags；不執行 simulation 或 GPU commands |
+| wWinMain | int WINAPI(HINSTANCE, HINSTANCE, PWSTR, int) | 建立 App、呼叫 app_init/app_run/app_shutdown，回傳 exit code |
 
 ---
 
@@ -912,7 +922,7 @@ bool math3d_ortho_lh(float width, float height, float near_z, float far_z, Mat4 
 
 ### 10.4 UCRT64 build
 
-建置目標為 UCRT64 MinGW-w64 GCC；連結 d3d11、dxgi、d3dcompiler、user32、gdi32、kernel32 等實際使用的系統 libraries。先採 C11、警告開啟、Release 使用 -O2；不要預設 -ffast-math，因為它會放寬浮點語意，對此 workload 沒有已證明收益。
+建置目標為 UCRT64 MinGW-w64 GCC；連結 d3d11、dxgi、d3dcompiler、user32、gdi32、kernel32 等實際使用的系統 libraries；使用 Unicode entry point 時加上 MinGW-w64 的 `-municode`，視窗程式加上 `-mwindows`。先採 C11、警告開啟、Release 使用 -O2；不要預設 -ffast-math，因為它會放寬浮點語意，對此 workload 沒有已證明收益。
 
 Runtime shader compile 可用 D3DCompile；若選擇 build-time compile，必須將 CSO 產物和 shader source 版本管理策略寫清楚。不得同時把 runtime compile 與外部 compiler pipeline 當成兩套正式路徑。
 
