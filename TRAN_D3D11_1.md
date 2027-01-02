@@ -128,7 +128,7 @@ if (next_index != BOARD_INDEX_UNSET) {
 - **length==1：** old head 同時是 old tail。將原 head word 清為 BOARD_CELL_NEXT_UNSET，再將 next cell 設為 SNAKE、NEXT=sentinel，並令 head_index=tail_index=next_index。這個分支到此結束；不得建立舊 head 到新 head 的 link。
 - **length>1：**
   1. 先讀取 old tail word 的 NEXT，解碼並保存 new_tail_index；它必須存在且小於 BOARD_CELLS。
-  2. 清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
+  2. 清除 old tail 的 SNAKE，並將其 NEXT 設為 sentinel；若 next_index 正好是 old_tail，該格之後再設為新 head。
   3. 將 old head 的 NEXT 設為 next_index（直接 index），保留 old head 的 SNAKE flag。
   4. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 sentinel。
   5. 更新 head_index=next_index、tail_index=new_tail_index；length 不變。
@@ -154,7 +154,7 @@ if (next_index != BOARD_INDEX_UNSET) {
 5. 相鄰蛇節的 Manhattan distance 恰為 1。
 6. 所有蛇節座標互不重複。
 7. head 的 NEXT 為 sentinel；每個非 head 蛇節的 NEXT 直接儲存下一個有效蛇節的零起算 index。
-8. SNAKE flag 數量恰等於 length；BERRY flag 數量為 0 或 1，且與 berry_index 是否為 sentinel 一致。
+8. SNAKE flag 數量恰等於 length；若 berry_index=sentinel，BERRY flag 數量必須為 0；否則 berry_index < BOARD_CELLS、恰有一個 BERRY flag，且該格 index 必須等於 berry_index。
 9. 非蛇格 NEXT 必須為 sentinel；任何 cell 不得同時有 SNAKE 與 BERRY。
 
 ### 3.4 Renderer 讀取介面
@@ -265,7 +265,7 @@ void game_reset(GameState *g, uint32_t seed)
 1. 若不是 GAME_RUNNING，返回。
 2. 取得 candidate direction：有 pending input 就使用該方向，否則沿用目前方向。確認其有效且不是反方向。
 3. 由 head_index 轉成 Cell，計算 next Cell；先檢查 bounds，禁止 uint8_t wraparound，再轉成 next_index。
-4. 讀取 target_word。若 SNAKE/BERRY 同時為 1，或非蛇格的 NEXT 不為 sentinel，或 BERRY flag 與 berry_index 不一致，視為狀態損毀並停止；不得開始 commit。
+4. 讀取 target_word。若 SNAKE/BERRY 同時為 1、非蛇格 NEXT 不為 sentinel，或 game_cell_is_berry(target_word) 與 (berry_index == next_index) 不一致，視為目標格/berry metadata 損毀並停止；另須保證 berry_index 為 sentinel 或小於 BOARD_CELLS。不得開始 commit。
 5. will_grow = game_cell_is_berry(target_word)。
 6. 若 target_word 有 SNAKE flag，只允許 !will_grow 且 next_index==tail_index；其他情況 GAME_OVER，不修改 board。
 7. 若 length>1，先保存 old tail word 並解碼 old_tail_successor；驗證 successor 存在且在 bounds 內。若 length==1，不解碼 successor。
