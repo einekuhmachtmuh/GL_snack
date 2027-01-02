@@ -30,7 +30,7 @@
 | 1 | BERRY | 此格是否被 berry 佔據 |
 | 2..15 | NEXT | 蛇鏈下一格的零起算 board index；0x3FFF 表示 unset，其餘值直接表示 index |
 
-蛇鏈方向固定為 **tail → … → head**。每個蛇節的 NEXT 指向下一個更靠近 head 的蛇節；head 的 NEXT=0x3FFF（unset）。GameState.head_index 與 tail_index 保存實際零起算 board index。
+蛇鏈方向固定為 **tail → … → head**。每個非 head 蛇節的 NEXT 直接儲存下一個更靠近 head 的零起算 board index；head 的 NEXT=0x3FFF（unset）。GameState.head_index 與 tail_index 保存實際零起算 board index。
 
 這讓 occupancy、berry 與蛇身拓撲共用同一個 16-bit cell。蛇節座標不另存 ring；遍歷時從 tail index 沿 NEXT 解碼至 head。一般移動只需更新尾端/頭端少數 cell words。
 
@@ -135,7 +135,7 @@ if (next_index != BOARD_INDEX_UNSET) {
 
 **成長：**
 1. 舊 tail 不釋放，tail_index 不變。
-2. 將 old head 的 NEXT 設為 next_index+1。
+2. 將 old head 的 NEXT 設為 next_index（直接 index）。
 3. 將 berry cell 的 BERRY 清除、SNAKE 設定，NEXT 設為 0。
 4. 更新 head_index=next_index、length++。
 5. 完成鏈與 board 更新後再產生下一顆 berry。
