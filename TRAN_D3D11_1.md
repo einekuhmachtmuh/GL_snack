@@ -76,7 +76,7 @@ typedef uint16_t BoardCell;
 #define BOARD_CELL_BERRY_MASK ((uint16_t)0x0002u)
 #define BOARD_CELL_NEXT_SHIFT 2u
 #define BOARD_CELL_NEXT_MASK  ((uint16_t)0xFFFCu)
-#define BOARD_INDEX_UNSET      ((uint16_t)0x3FFFu)
+#define BOARD_INDEX_UNSET      ((uint16_t)CELL_INDEX_UNSET)
 #define BOARD_CELL_NEXT_UNSET  ((uint16_t)(BOARD_INDEX_UNSET << BOARD_CELL_NEXT_SHIFT))
 ```
 
@@ -136,7 +136,7 @@ if (next_index != BOARD_INDEX_UNSET) {
 **成長：**
 1. 舊 tail 不釋放，tail_index 不變。
 2. 將 old head 的 NEXT 設為 next_index（直接 index）。
-3. 將 berry cell 的 BERRY 清除、SNAKE 設定，NEXT 設為 0。
+3. 將 berry cell 的 BERRY 清除、SNAKE 設定，NEXT 設為 sentinel。
 4. 更新 head_index=next_index、length++。
 5. 完成鏈與 board 更新後再產生下一顆 berry。
 
@@ -153,7 +153,7 @@ if (next_index != BOARD_INDEX_UNSET) {
 4. 每節均有 SNAKE flag，座標均在 bounds 內。
 5. 相鄰蛇節的 Manhattan distance 恰為 1。
 6. 所有蛇節座標互不重複。
-7. head 的 NEXT 為 0；每個非 head 蛇節的 NEXT 指向下一個有效蛇節。
+7. head 的 NEXT 為 sentinel；每個非 head 蛇節的 NEXT 直接儲存下一個有效蛇節的零起算 index。
 8. SNAKE flag 數量恰等於 length；BERRY flag 數量為 0 或 1，且與 berry_index 是否為 sentinel 一致。
 9. 非蛇格 NEXT 必須為 sentinel；任何 cell 不得同時有 SNAKE 與 BERRY。
 
@@ -207,7 +207,7 @@ struct GameState {
 - 蛇長度 3，head=(17,12)、body=(17,13)、tail=(17,14)；初始化 board index：tail=(17,14) → index 507，body=(17,13) → index 472，head=(17,12) → index 437；設定 board[507] NEXT=472、board[472] NEXT=437、board[437] NEXT=BOARD_INDEX_UNSET，三格皆設 SNAKE；head_index=437、tail_index=507、length=3。
 - 初始方向 DIR_UP。
 - 預設速度間隔 102 ms。
-- 第一顆 berry 從 EMPTY 格等機率選取。
+- 初始化時 berry_index=BOARD_INDEX_UNSET；第一顆 berry 從 EMPTY 格等機率選取，spawn 成功後寫入實際 index。
 - `GAME_RUNNING`、`has_pending_direction=0`；berry spawn 成功後 `berry_index < BOARD_CELLS`。
 - 初始 `render_revision=1`。
 
@@ -866,7 +866,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 ### 13.1 16-bit board cell
 
 - _Static_assert 拒絕 BOARD_CELLS > 16383，並允許 BOARD_CELLS == 16383。
-- NEXT sentinel 16383/unset、NEXT 0/index 0、NEXT 16382/index 16382 正確；不允許把 sentinel 當作 index。
+- NEXT 與 berry_index 的 sentinel 16383/unset、index 0、最大合法 index 16382 均正確；不允許把 sentinel 當作 index。
 - bit 0/bit 1/NEXT 欄位互不覆寫；更新 flags 保留 NEXT，更新 NEXT 保留 flags。
 - 空格、非蛇格與 head 的 NEXT 必須為 sentinel；空 board 初始化後每個 word 應為 0xFFFC。
 - 不得同時設定 SNAKE 與 BERRY。
