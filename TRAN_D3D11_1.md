@@ -476,9 +476,9 @@ Resize 不重建 cube mesh、board mesh、shader、instance VB 或 scene CB，�
 
 | Resource | D3D11 描述 | 本案用途／pipeline 位置 |
 |---|---|---|
-| Cube VB | IMMUTABLE + VERTEX_BUFFER | 24 個面分離 normal vertices；IA vertex fetch |
-| Cube IB | IMMUTABLE + INDEX_BUFFER | 36 個 R16 indices；IA index fetch |
-| Board VB | IMMUTABLE + VERTEX_BUFFER | 4 個 position/UV vertices；IA vertex fetch |
+| Cube VB | IMMUTABLE + VERTEX_BUFFER | 24 × 24 = 576 bytes；IA vertex fetch |
+| Cube IB | IMMUTABLE + INDEX_BUFFER | 36 × uint16_t = 72 bytes；IA index fetch |
+| Board VB | IMMUTABLE + VERTEX_BUFFER | 4 × 20 = 80 bytes；IA vertex fetch |
 | Instance VB | DYNAMIC + CPU_ACCESS_WRITE + VERTEX_BUFFER | 最多 945 筆 per-instance center/kind；IA 第二個 input slot |
 | Scene CB | DEFAULT + CONSTANT_BUFFER | VS/PS 共用的 view-projection、lighting 與顏色常數 |
 | Back buffer + RTV | swap-chain buffer + RENDER_TARGET view | OM render target，最終畫面輸出 |
@@ -571,7 +571,6 @@ typedef struct Renderer {
     ID3D11InputLayout *board_layout, *cube_layout;
     ID3D11RasterizerState *rasterizer_state;
     ID3D11DepthStencilState *depth_state;
-    ID3D11BlendState *blend_state;
     CubeInstance cpu_instances[BOARD_CELLS];
     UINT instance_count, width, height;
     D3D11_VIEWPORT viewport;
@@ -609,6 +608,7 @@ renderer_init 僅對全零物件呼叫，建立 device/interface、swap chain、
 - cube center world_y = 0.25f
 - board plane y=0，bounds x=[-17.5,17.5]、z=[-13.5,13.5]。
 - cube 尺寸 0.86 × 0.50 × 0.86；底面貼近 board，cell 間約 0.14 unit 空隙。
+- DIR_UP 對應 z-1/world +Z；DIR_RIGHT 對應 x+1/world +X。
 
 ### 9.2 Scene constant buffer
 
@@ -639,6 +639,8 @@ Top-down left-handed orthographic camera：eye=(0,24,0)、target=(0,0,0)、up=(0
 | Cube PS | 依插值 normal/kind 算 pixel color | head/body/berry 顏色與 ambient+diffuse |
 
 Entry points：board_vs_main/cube_vs_main（vs_5_0），board_ps_main/cube_ps_main（ps_5_0）。Board PS 做 checker/grid；Cube PS 依 kind 選 head 灰、body 白、berry 紅，再做固定 ambient+diffuse lighting。全部 opaque、alpha=1。第一版不建立 texture/SRV/sampler/shadow map。
+
+Runtime shader compile 使用 D3DCompileFromFile；shader path 以 executable directory 為基準，不依賴 current working directory。Compiler failure 必須輸出完整 error blob。
 
 HLSL 編譯輸出 bytecode；CreateVertexShader/CreatePixelShader 建立可綁定的 shader object；CreateInputLayout 依 VS input signature 驗證 IA layout。三者分別是「程式編譯」、「shader object 建立」、「輸入資料格式契約」，不可混為一個 GPU pipeline stage。shader object 建立時不執行 VS/PS；shader 只在相應 draw 的 pipeline work 中被執行。
 
@@ -1188,23 +1190,23 @@ Microsoft Learn（頁面未列個人作者；發布者 Microsoft）：
 
 ### 16.4 Intel / Mesa / 同儕審查學術資料
 
-32. **Intel® Core™ i5-4200U Processor Specifications**, Intel Corporation  
+37. **Intel® Core™ i5-4200U Processor Specifications**, Intel Corporation  
     https://www.intel.com/content/www/us/en/products/sku/75459/intel-core-i54200u-processor-3m-cache-up-to-2-60-ghz/specifications.html  
     用途：特定 Haswell SKU 的公開硬體規格；不代表所有 HD 4400 裝置配置相同。
 
-33. **Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family; Volume 7: 3D Media GPGPU Engine (Haswell)**, Intel Corporation, dated 21 January 2014  
+38. **Intel Open Source Graphics Programmer’s Reference Manual (PRM) for the 2013 Intel® Core™ Processor Family; Volume 7: 3D Media GPGPU Engine (Haswell)**, Intel Corporation, dated 21 January 2014  
     https://cdrdv2-public.intel.com/690973/intel-gfx-prm-osrc-hsw-3d-media-gpgpu-engine_0.pdf  
     用途：Haswell VF/VS/CLIP/SF/WM 與 pixel backend 的硬體架構參照；不是 D3D11 Windows UMD 實作文件。
 
-34. **Mesa Amber Branch**, Mesa Project  
+39. **Mesa Amber Branch**, Mesa Project  
     https://docs.mesa3d.org/amber.html  
     用途：i965 legacy driver branch 背景。
 
-35. **Mesa Crocus source**, Mesa Project  
+40. **Mesa Crocus source**, Mesa Project  
     https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/gallium/drivers/crocus  
     用途：公開 Gallium Intel Gen7+ driver source，用來理解 Linux driver 的 draw/state preparation；不是 Windows D3D11 driver。
 
-36. George Marsaglia, **“Xorshift RNGs,”** *Journal of Statistical Software*, 8(14), 1–6 (2003), published 4 July 2003, DOI: 10.18637/jss.v008i14.  
+41. George Marsaglia, **“Xorshift RNGs,”** *Journal of Statistical Software*, 8(14), 1–6 (2003), published 4 July 2003, DOI: 10.18637/jss.v008i14.  
     https://www.jstatsoft.org/article/view/v008i14  
     https://doi.org/10.18637/jss.v008i14  
     JSS review policy: https://www.jstatsoft.org/authors  
