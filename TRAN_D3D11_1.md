@@ -22,7 +22,7 @@
 
 ### 1.2 最終資料模型
 
-採用單一 **16-bit-per-cell board**，不再保存獨立的 2-bit occupancy map 或 NEXT-linked chain。每格是一個 uint16_t：
+採用單一 **16-bit-per-cell board**，不再保存獨立的 2-bit occupancy map 或 Cell ring。每格是一個 uint16_t：
 
 | Bits | 欄位 | 意義 |
 |---|---|---|
@@ -715,7 +715,7 @@ ReactOS/Wine source 也不能作為 Windows `WRITE_DISCARD` 無 stall、必然 r
 ### 11.1 已知工作量
 
 - 16-bit board：945 × 2 = 1,890 bytes（flags 與 NEXT 共存於每格）。
-- （不再配置獨立 Cell ring）。
+- （不另配置蛇身 ring）。
 - 最大 instance upload：945 × 16 = 15,120 bytes。
 - Cube VB：576 bytes。
 - Cube IB：72 bytes。
@@ -897,7 +897,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 
 ### 13.4 Differential / randomized tests
 
-另寫獨立 reference model：測試專用簡單線性陣列（每次移動 shift 一格）而不是複製正式 ring 演算法。對相同 seed 與方向輸入逐 tick 比較：
+另寫獨立 reference model：測試專用簡單線性陣列（每次移動 shift 一格）而不是複製正式 NEXT-chain 演算法。對相同 seed 與方向輸入逐 tick 比較：
 - status、direction、length；
 - tail→head 完整 cell sequence；
 - 所有 board states；
