@@ -872,7 +872,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - 不得同時設定 SNAKE 與 BERRY。
 - bounds check 在 index 計算與 board access 之前。
 - 隨機 word encode/decode 與 reference model 對照。
-- SNAKE count 等於 length；BERRY count 為 0 或 1，且與 berry_index sentinel 狀態一致。
+- SNAKE count 等於 length；berry_index=sentinel 時 BERRY count 必須為 0，否則 berry_index < BOARD_CELLS、BERRY count 必須恰為 1，且該唯一 BERRY 格的 index 必須等於 berry_index。
 
 ### 13.2 NEXT-linked snake chain
 
