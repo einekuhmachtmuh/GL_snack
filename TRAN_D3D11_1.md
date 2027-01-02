@@ -119,12 +119,14 @@ if (encoded != 0u) {
 令 old_head=head_index、old_tail=tail_index，新頭格為 next_index。所有 collision 與格式驗證必須在任何 word 寫入前完成。
 
 **一般移動、不成長：**
-1. 若 length>1，先讀取 old tail word 的 NEXT，解碼並保存 new_tail_index；它必須存在且小於 BOARD_CELLS。
-2. 若 length==1，old head 同時是 old tail：將原 head word 清為 0，再將 next cell 設為 SNAKE、NEXT=null，並令 head_index=tail_index=next_index。不得建立舊 head 到新 head 的 link。
-3. 若 length>1，清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
-4. 將 old head 的 NEXT 設為 next_index+1，保留 old head 的 SNAKE flag。
-5. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 0。
-6. 更新 head_index=next_index、tail_index=new_tail_index；length 不變。
+
+- **length==1：** old head 同時是 old tail。將原 head word 清為 0，再將 next cell 設為 SNAKE、NEXT=null，並令 head_index=tail_index=next_index。這個分支到此結束；不得建立舊 head 到新 head 的 link。
+- **length>1：**
+  1. 先讀取 old tail word 的 NEXT，解碼並保存 new_tail_index；它必須存在且小於 BOARD_CELLS。
+  2. 清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
+  3. 將 old head 的 NEXT 設為 next_index+1，保留 old head 的 SNAKE flag。
+  4. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 0。
+  5. 更新 head_index=next_index、tail_index=new_tail_index；length 不變。
 
 **成長：**
 1. 舊 tail 不釋放，tail_index 不變。
