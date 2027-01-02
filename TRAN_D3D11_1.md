@@ -470,23 +470,25 @@ Resize 不重建 cube mesh、board mesh、shader、instance VB 或 scene CB，�
 
 ---
 
-## 8. GPU resources、buffer mapping 與 draw path
+## 8. GPU resources、D3D11 objects 與資料流
 
-### 8.1 Resource table
+### 8.1 Resource 與用途
 
-| Resource | Usage / Bind | 大小與生命週期 |
+| Resource | D3D11 描述 | 本案用途／pipeline 位置 |
 |---|---|---|
-| Cube VB | IMMUTABLE / VERTEX_BUFFER | 24 vertices × 24 bytes = 576 bytes |
-| Cube IB | IMMUTABLE / INDEX_BUFFER | 36 × uint16_t = 72 bytes |
-| Board VB | IMMUTABLE / VERTEX_BUFFER | 4 vertices × 20 bytes = 80 bytes |
-| Instance VB | DYNAMIC + CPU_ACCESS_WRITE / VERTEX_BUFFER | 945 × 16 = 15,120 bytes |
-| Scene CB | DEFAULT / CONSTANT_BUFFER | 144 bytes；camera/light 改變才 UpdateSubresource |
-| Back buffer RTV | swap-chain owned view | resize 時重建 |
-| Depth texture/DSV | DEFAULT / DEPTH_STENCIL | resize 時重建 |
+| Cube VB | IMMUTABLE + VERTEX_BUFFER | 24 個面分離 normal vertices；IA vertex fetch |
+| Cube IB | IMMUTABLE + INDEX_BUFFER | 36 個 R16 indices；IA index fetch |
+| Board VB | IMMUTABLE + VERTEX_BUFFER | 4 個 position/UV vertices；IA vertex fetch |
+| Instance VB | DYNAMIC + CPU_ACCESS_WRITE + VERTEX_BUFFER | 最多 945 筆 per-instance center/kind；IA 第二個 input slot |
+| Scene CB | DEFAULT + CONSTANT_BUFFER | VS/PS 共用的 view-projection、lighting 與顏色常數 |
+| Back buffer + RTV | swap-chain buffer + RENDER_TARGET view | OM render target，最終畫面輸出 |
+| Depth texture + DSV | DEFAULT + DEPTH_STENCIL view | OM depth/stencil attachment |
+| VS/PS objects | compiled shader bytecode 建立的 shader objects | VS vertex processing、PS pixel shading |
+| InputLayout | shader input signature + element descriptors | 描述 IA stream 欄位如何組成 VS input |
 
-Immutable buffers 建立時必須提供初始資料。Dynamic instance buffer 使用 `D3D11_USAGE_DYNAMIC`、`D3D11_CPU_ACCESS_WRITE`、`D3D11_BIND_VERTEX_BUFFER`。`ByteWidth` 固定為 15,120 bytes；`MiscFlags=0`、`StructureByteStride=0`。
+Immutable buffers 建立時提供初始資料；instance VB 的 ByteWidth=945*16=15,120 bytes。Scene CB 為 144 bytes，符合 16-byte 對齊。MiscFlags=0；一般 vertex/index buffer 的 StructureByteStride=0。資源描述只決定 D3D resource contract，不等於指定實體 VRAM/系統記憶體位置；實際 placement 由 runtime/driver/OS 管理。
 
-### 8.2 Instance ABI
+### 8.2 CPU/GPU ABI
 
 ```c
 typedef struct CubeVertex {
@@ -499,53 +501,60 @@ typedef struct BoardVertex {
     float uv[2];
 } BoardVertex; /* 20 bytes */
 
-typedef enum CubeKind {
-    CUBE_BODY = 1,
-    CUBE_HEAD = 2,
-    CUBE_BERRY = 3
-} CubeKind;
-
 typedef struct CubeInstance {
     float center[3];
     uint32_t kind;
 } CubeInstance; /* 16 bytes */
 ```
 
-以 `_Static_assert` 驗證 sizeof 與 `offsetof(CubeInstance, kind)==12`。GPU input layout 使用 POSITION0 float3、NORMAL0 float3、INSTANCECENTER0 float3、INSTANCEKIND0 R32_UINT。Instance stream slot 的 input classification 設為 PER_INSTANCE_DATA，step rate=1。
+以 _Static_assert 驗證 sizeof 與 offsetof(kind)==12。InputLayout 將 CubeVertex stream slot 0 定義為 per-vertex POSITION0/NORMAL0；slot 1 定義為 per-instance INSTANCECENTER0/INSTANCEKIND0，step rate=1。INSTANCEKIND0 使用 DXGI_FORMAT_R32_UINT，VS input 應使用對應 uint 型別。
 
-不把 Cell、Direction 或 C enum 直接當 vertex ABI。每筆 Instance 明確建立 world-space center 與 32-bit kind。
+InputLayout 不是 vertex buffer，也不會自行搬運頂點；它是 IA 解讀 buffer bytes 的格式描述，且建立時必須與 VS bytecode input signature 相容。ReactOS/Wine 的 d3d11_device_CreateInputLayout 將 element descriptors 與 shader bytecode 傳入 d3d_input_layout_create，再把其內部 declaration 綁到 WineD3D context；這是「格式描述 → 下層 vertex declaration」的直接例子，不代表 Windows UMD 內部採用相同結構。
 
-Pipeline state 固定如下：opaque blend（BlendEnable=FALSE）、depth test enabled、DepthWriteMask=ALL、DepthFunc=LESS、stencil disabled；Rasterizer 使用 SOLID、BACK-face culling、FrontCounterClockwise=FALSE、DepthClipEnable=TRUE、ScissorEnable=FALSE。Cube index winding 與 board triangle-strip winding 必須配合該 front-face convention；以 RenderDoc/Debug Layer 驗證，不要靠反覆切換 cull mode 掩蓋 winding bug。Viewport 的 MinDepth/MaxDepth 為 0/1。`OMSetRenderTargets` 綁定單一 RTV/DSV；本案不建立 MSAA resources。
+### 8.3 D3D11 object / function 對照
 
-`CreateBuffer` 的 immutable VB/IB/board VB 必須提供 `D3D11_SUBRESOURCE_DATA::pSysMem`；其 `D3D11_BUFFER_DESC` 使用 CPUAccessFlags=0。Dynamic instance VB 則 CPUAccessFlags=`D3D11_CPU_ACCESS_WRITE`、Usage=`D3D11_USAGE_DYNAMIC`。Scene CB 使用 `D3D11_BIND_CONSTANT_BUFFER`、Usage=`D3D11_USAGE_DEFAULT`、CPUAccessFlags=0；更新走 `UpdateSubresource`。所有 `Create*` 都檢查 HRESULT。
+以下「ReactOS 對照」是 ReactOS tree 內 Wine D3D11 相容層的實際 wrapper/委派關係；「推論」是對 D3D11 物件責任與 pipeline 的解釋，不是 Microsoft 私有實作的斷言。
 
+| API／物件 | ReactOS/Wine 可觀察的工作 | 在本案的實際角色 |
+|---|---|---|
+| ID3D11Device::CreateBuffer | d3d11_device_CreateBuffer 呼叫 d3d_buffer_create，成功後回傳 buffer interface | 建立有特定 Usage/Bind/CPU access contract 的 GPU resource；不會因此把資料直接畫出來 |
+| ID3D11Device::CreateInputLayout | d3d_input_layout_create 解析 element 描述與 VS bytecode | 固定 IA 如何從多個 stream 取出 attribute |
+| CreateVertexShader／CreatePixelShader | wrapper 建立對應 shader object，保存/交由 WineD3D shader abstraction 處理 bytecode | 建立可被 context 綁定的 shader state；建立 shader 不等於執行 shader |
+| IASetInputLayout | 轉成 WineD3D vertex declaration | 設定 vertex fetch 的欄位解碼方式 |
+| IASetVertexBuffers | 將 buffer、offset、stride 轉成 stream source state | 指定 vertex 與 instance 資料來源；slot/step rate 決定每頂點或每 instance 前進 |
+| IASetIndexBuffer | 將 buffer、DXGI format、offset 轉成 index-buffer state | 指定 index fetch；R16_UINT 對應本案 16-bit index |
+| IASetPrimitiveTopology | 將 D3D topology 轉為 WineD3D primitive type | 指定 index/vertex 如何組成 triangle strip/list 等 primitive |
+| VSSetShader／PSSetShader | 將 D3D shader object 對應到 stage shader | 設定 VS/PS 程式；shader stage 本身在 Draw 時才參與工作 |
+| VSSetConstantBuffers／PSSetConstantBuffers | 共用 helper 將 buffer/offset/count 轉成 shader constant-buffer state | 將 SceneConstants 綁到 shader slot；不等於每次 Set 都立即執行 GPU 工作 |
+| OMSetRenderTargets | 將 RTV/DSV view 轉為 WineD3D render-target/depth view state | 指定 pixel output 寫入的 render target 與 depth attachment |
+| RSSetViewports／RSSetState | 將 viewport/rasterizer 描述轉為下層 state | 控制 viewport transform、裁切/光柵化相關設定 |
+| OMSetBlendState／OMSetDepthStencilState | 更新 output-merger state | 控制 blend、depth/stencil 測試與寫入 |
+| ClearRenderTargetView／ClearDepthStencilView | 對指定 view 發出 clear 操作 | 清除 render target/depth attachment；不是以 PS 畫滿矩形 |
+| Map／Unmap | 轉換 map type，委派到 WineD3D resource/context map/unmap | 暫時取得 CPU 可存取的 resource 位址並結束 mapping；不等於一般 heap pointer |
+| Draw／DrawIndexedInstanced | 轉成 WineD3D context draw call | 提交一個 graphics draw workload；讓目前已設定的 IA、shader、rasterizer、OM state 一起生效 |
+| Present | 走 swap-chain presentation path | 將完成的 back buffer 交給 DXGI/display presentation 流程 |
 
-### 8.3 WRITE_DISCARD 更新流程
+這些 API 大多是「更新 context state」或「描述資源」；不能簡化成每呼叫一次就必定產生一個獨立 GPU command packet。真正 draw 工作以 Draw 類呼叫為邏輯提交點，但 runtime/UMD 可延遲、合併或重新編排底層工作。
 
-只有 `render_revision` 改變或 `upload_valid==false` 時更新 instance buffer：
+### 8.4 Map、WRITE_DISCARD 與 buffer 更新
 
-1. 先沿 16-bit board cell 的 NEXT chain 在 CPU staging array 建立完整 instance list（tail→head；最後一節為 head），再附加 berry。
-2. 確認 `instance_count <= BOARD_CELLS`。注意蛇滿格時不會有 berry，故蛇＋berry 的總 instance 數仍不超過 945。
-3. 呼叫 `ID3D11DeviceContext1_Map(context, (ID3D11Resource *)instance_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`。
-4. Map 成功後，將 `instance_count * sizeof(CubeInstance)` bytes memcpy 到 `mapped.pData`。
-5. 呼叫 `ID3D11DeviceContext1_Unmap(context, (ID3D11Resource *)instance_vb, 0)`。
-6. 只有 Map、copy、Unmap 完成後才更新 `uploaded_render_revision` 與 `upload_valid=true`。
+只有 render_revision 改變或 upload_valid==false 才重建並上傳 instance list：
 
-Map 失敗不得 Unmap；不要用舊 instance data 假裝代表最新 GameState。Map 成功後必須 Unmap。Map 期間 GPU 不可存取該 subresource；mapped pointer 僅在 mapping 期間有效，不得在 Unmap 後保留使用。
+1. CPU 沿 board NEXT chain 產生完整 tail→head instance list，再附加 berry。
+2. 驗證 instance_count <= BOARD_CELLS。
+3. 對 instance VB 呼叫 Map(..., D3D11_MAP_WRITE_DISCARD, ...)。
+4. Map 成功後只做順序 memcpy；不讀 mapped memory、不在 mapped window 內呼叫其他 immediate-context API。
+5. 呼叫 Unmap；成功完成後才更新 uploaded revision。
 
-`WRITE_DISCARD` 的語意是整個 mapped subresource 的舊內容變成 undefined，不是保留舊 buffer 再局部修改。因為每次都覆寫本 frame 的完整有效 instance list，所以不讀 mapped memory、不做 read-modify-write，也不依賴 buffer 尾端未使用資料。write-combined memory 可能不適合 CPU read；只做順序寫入/memcpy。
+Map 回傳的 pData、RowPitch、DepthPitch 是 mapped subresource 的暫時 CPU view；buffer 的 RowPitch/DepthPitch 不用來推導 instance stride，instance stride 仍由 IASetVertexBuffers 的 stride 指定。ReactOS/Wine 的 Map wrapper 會先將 pData 設 NULL，將 D3D11 map type 轉為 WineD3D map flags，成功後才填入 data/pitch；Unmap 再委派下層 context。此程式路徑支持 Map 是受控 resource mapping 的觀察，但不能推論 Windows runtime 一定如何分配記憶體。
 
-D3D runtime/driver 可自行管理 mapping 與底層儲存；常見 driver 可透過替換 backing storage/renaming 降低 GPU 尚在讀取舊資料時的同步，但這是實作策略，不是 `WRITE_DISCARD` 保證、也不保證 Map 永不阻塞或資料 zero-copy。Map 可能等待資源可用，實際 latency 需量測。
+WRITE_DISCARD 令整個 mapped subresource 的舊內容視為 undefined。本案每次覆寫完整有效 instance list，故不依賴舊內容。Driver 可能透過 backing-store renaming 等策略降低 GPU/CPU hazard，但 API 不保證 renaming、zero-copy、固定記憶體類型或 Map 永不阻塞。若 Map 失敗不得 Unmap，也不得把舊 instance list 當成新 GameState 的畫面。
 
-不用 `WRITE_NO_OVERWRITE` append ring：本 workload 每次是單一連續 batch、整個 instance list 完整替換，並無多段 append producer。D3D11.1 對 dynamic constant buffers/SRV 的 NO_OVERWRITE 支援也不是本案需求。不要把 `CopySubresourceRegion1` 的 flags 與 `D3D11_MAP` 枚舉混為一談。
+不使用 WRITE_NO_OVERWRITE append ring：本 workload 是一次完整替換的單一 batch，沒有多段 append producer。Map 的效能與 stall 必須在實際 Windows driver 上量測。
 
-### 8.4 Mapped duration
+### 8.5 Pipeline state 與 Renderer ownership
 
-CPU staging list 應先完成，再 Map，縮短 mapped window。Map 到 Unmap 期間只執行 memcpy，不呼叫 Draw、Present、GetData 或其他 immediate-context methods。這有利於縮短資源被 CPU 持有的時間；不是對 GPU parallelism 的硬性保證。
-
-### 8.5 Renderer ownership 與 function contract
-
-Renderer 只由 renderer module 擁有與操作；App 不直接讀寫 COM pointers。結構可依下列 ownership 分組實作，欄位不得散落在不同模組：
+固定 baseline：opaque blend；depth test enabled、DepthWriteMask=ALL、DepthFunc=LESS、stencil disabled；SOLID rasterizer、BACK-face culling、FrontCounterClockwise=FALSE、DepthClipEnable=TRUE；viewport MinDepth/MaxDepth=0/1。Cube index winding 與 board strip winding 必須符合 front-face convention。OMSetRenderTargets 綁單一 RTV/DSV；不使用 MSAA。
 
 ```c
 typedef struct Renderer {
@@ -555,22 +564,16 @@ typedef struct Renderer {
     ID3D11RenderTargetView *rtv;
     ID3D11Texture2D *depth_texture;
     ID3D11DepthStencilView *dsv;
-    ID3D11Buffer *cube_vb;
-    ID3D11Buffer *cube_ib;
-    ID3D11Buffer *board_vb;
-    ID3D11Buffer *instance_vb;
-    ID3D11Buffer *scene_cb;
-    ID3D11VertexShader *board_vs;
-    ID3D11PixelShader *board_ps;
-    ID3D11VertexShader *cube_vs;
-    ID3D11PixelShader *cube_ps;
-    ID3D11InputLayout *board_layout;
-    ID3D11InputLayout *cube_layout;
+    ID3D11Buffer *cube_vb, *cube_ib, *board_vb;
+    ID3D11Buffer *instance_vb, *scene_cb;
+    ID3D11VertexShader *board_vs, *cube_vs;
+    ID3D11PixelShader *board_ps, *cube_ps;
+    ID3D11InputLayout *board_layout, *cube_layout;
     ID3D11RasterizerState *rasterizer_state;
     ID3D11DepthStencilState *depth_state;
+    ID3D11BlendState *blend_state;
     CubeInstance cpu_instances[BOARD_CELLS];
-    UINT instance_count;
-    UINT width, height;
+    UINT instance_count, width, height;
     D3D11_VIEWPORT viewport;
     D3D_FEATURE_LEVEL feature_level;
     uint64_t uploaded_render_revision;
@@ -578,7 +581,7 @@ typedef struct Renderer {
 } Renderer;
 ```
 
-函式責任：
+Renderer 擁有所有列出的 COM references；App 不直接操作它們。若實際程式使用 default blend state 而不建立 BlendState object，刪除對應欄位即可，不能保留未使用的 owned pointer。函式契約：
 
 ```c
 HRESULT renderer_init(Renderer *, HWND, UINT, UINT, bool require_fl11_1);
@@ -587,134 +590,169 @@ HRESULT renderer_render(Renderer *, const GameState *);
 void renderer_shutdown(Renderer *);
 ```
 
-`renderer_init` 只對全零 Renderer 呼叫一次，建立 device/interfaces、swap chain、size resources、geometry、shaders 與 pipeline；失敗可安全呼叫 shutdown。`renderer_resize` 只處理 back buffer/depth/viewport。`renderer_render` 只由擁有 immediate context 的主執行緒呼叫。`renderer_shutdown` 先 ClearState 再 Release 所有非 NULL owned interface，設回 NULL，可重複執行。暫存 IDXGIDevice/IDXGIAdapter/IDXGIFactory2 在建立 swap chain 後即 Release，不留作長期 ownership。
+renderer_init 僅對全零物件呼叫，建立 device/interface、swap chain、size resources、geometry、shaders 與 state objects；任何失敗都可走安全 shutdown。renderer_resize 只重建 back-buffer/depth/viewport 資源。renderer_render 只由 immediate-context owner thread 呼叫。renderer_shutdown 先 ClearState，再 Release 所有非 NULL owned COM interfaces 並設 NULL，可重複呼叫。
 
 ---
 
-## 9. Mesh、constant buffer、shader 與座標
+## 9. Geometry、constant buffer、shader 與畫面生成
 
-### 9.1 Geometry
+### 9.1 Geometry 與 instance 語意
 
-- Cube：24 個分面法線 vertices、36 個 uint16 indices；每面獨立 normal，避免跨面平滑。
-- Board：一個 4-vertex triangle strip，pixel shader 依 UV 產生 checker/grid，不為每格建立 geometry。
-- Instance center：每格一個 cube center，height 固定。
-- 每個 snake tile 不建立獨立 VB/IB/resource/draw call。
+- Cube：24 個 vertices、36 個 uint16 indices；每面獨立 normal，避免跨面平滑。
+- Board：4-vertex triangle strip；pixel shader 依 UV 產生 checker/grid，不為每格建立 geometry。
+- 每個蛇節與 berry 共用同一 cube VB/IB；instance data 提供 center 與 kind。
+- 不建立 per-cube resource、per-cube shader 或 per-cube draw call。
 
-### 9.2 World-space mapping
+座標：
+- world_x = cell.x - 17.0f
+- world_z = 13.0f - cell.z
+- cube center world_y = 0.25f
+- board plane y=0，bounds x=[-17.5,17.5]、z=[-13.5,13.5]。
+- cube 尺寸 0.86 × 0.50 × 0.86；底面貼近 board，cell 間約 0.14 unit 空隙。
 
-- `world_x = cell.x - 17.0f`
-- `world_z = 13.0f - cell.z`
-- cube center `world_y = 0.25f`
-- board plane `y=0`，bounds：x ∈ [-17.5,17.5]、z ∈ [-13.5,13.5]。
-- cube 尺寸 0.86 × 0.50 × 0.86；底面貼近 board plane，cell 間保留約 0.14 unit 空隙。
-- UP 對應 z-1，world +Z；RIGHT 對應 x+1，world +X。
-
-### 9.3 Camera 與 letterbox
-
-採 left-handed orthographic top-down camera：
-- eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)。
-- near/far=0.1/50。
-- 投影範圍 width=38.5、height=29.7。
-- viewport 保持 35:27 aspect；視窗較寬或較高時 letterbox，不能拉伸格子。
-- resize 時重新計算 viewport，camera projection 保持 board 的正確 aspect。
-
-### 9.4 Matrix convention
-
-- CPU matrix 為 row-major。
-- row-vector：`clip = position * view * projection`。
-- HLSL 使用 `row_major float4x4 view_proj`，以 `mul(float4(position,1), view_proj)`。
-- D3D clip-space depth 為 [0,1]。
-- 無旋轉與非均勻縮放時，不需要 general inverse-transpose normal matrix。
-- math3d helper 必須對零向量、eye==target、up 平行 forward、NaN/Inf、非法 near/far 回傳 false，不產生 NaN/Inf。
-
-### 9.5 Scene constant buffer
+### 9.2 Scene constant buffer
 
 ```c
 typedef struct SceneConstants {
     float view_proj[16]; /* 64 bytes */
     float light_dir[4];  /* 16 */
-    float ambient[4];    /* 16 */
-    float diffuse[4];    /* 16 */
-    float body_color[4]; /* 16 */
+    float ambient[4];   /* 16 */
+    float diffuse[4];   /* 16 */
+    float body_color[4];/* 16 */
     float berry_color[4];/* 16 */
-} SceneConstants;        /* 144 bytes */
+} SceneConstants;       /* 144 bytes */
 ```
 
-驗證 size=144、每欄位 offset。HLSL cbuffer b0 使用相同順序，matrix 為 `row_major`。Constant buffer ByteWidth 必須為 16-byte multiple；144 bytes 合法。以 DEFAULT usage 建立；camera/light 改變時用 `UpdateSubresource` 更新。Head 灰色可由 `CubeKind` 在 pixel shader 固定選色，不額外增加 constant buffer 欄位。
+以 _Static_assert 驗證 size=144 與每欄位 offset。HLSL cbuffer b0 順序相同，matrix 使用 row_major。CPU row-vector：clip = position * view * projection；HLSL 用 mul(float4(position,1), view_proj)。144 bytes 是 16-byte multiple，使用 DEFAULT constant buffer；camera/light 改變才以 UpdateSubresource 更新。Head 顏色由 kind 選擇，不增加 CB 欄位。
 
-### 9.6 Shader pipeline
+### 9.3 Camera 與 viewport
 
-HLSL entrypoints：
-- board VS: `board_vs_main`, `vs_5_0`
-- board PS: `board_ps_main`, `ps_5_0`
-- cube VS: `cube_vs_main`, `vs_5_0`
-- cube PS: `cube_ps_main`, `ps_5_0`
+Top-down left-handed orthographic camera：eye=(0,24,0)、target=(0,0,0)、up=(0,0,1)，near/far=0.1/50，projection 範圍 width=38.5、height=29.7。Viewport 保持 35:27；視窗多出的區域 letterbox，避免格子變形。Resize 時重新計算 viewport 與 size-dependent resources。D3D clip-space depth 為 [0,1]。math helper 對零向量、eye==target、up 平行 forward、NaN/Inf、非法 near/far 回傳 false。
 
-Board PS 只做 checker/grid；Cube PS 依 kind 選擇 head 灰色、body 白色、berry 紅色，再套用固定 ambient + diffuse lighting。全部 opaque，alpha=1。第一版不建立 texture/SRV/Sampler/BlendState/shadow map。
+### 9.4 Shader stages
 
-Runtime shader compile 使用 `D3DCompileFromFile`；shader path 以 executable directory 為基準，不依賴 current working directory。Compiler failure 必須輸出完整 error blob；不可只回報通用初始化失敗。
+| Shader | Input / output 職責 | 本案計算 |
+|---|---|---|
+| Board VS | 將 board position 轉 clip-space，傳遞 UV | 只轉換四角 |
+| Board PS | 產生 board pixel color | checker/grid |
+| Cube VS | IA 組成的 vertex + instance data → clip position、normal、kind | instance center 平移、view-projection |
+| Cube PS | 依插值 normal/kind 算 pixel color | head/body/berry 顏色與 ambient+diffuse |
 
-### 9.7 Draw sequence
+Entry points：board_vs_main/cube_vs_main（vs_5_0），board_ps_main/cube_ps_main（ps_5_0）。Board PS 做 checker/grid；Cube PS 依 kind 選 head 灰、body 白、berry 紅，再做固定 ambient+diffuse lighting。全部 opaque、alpha=1。第一版不建立 texture/SRV/sampler/shadow map。
+
+HLSL 編譯輸出 bytecode；CreateVertexShader/CreatePixelShader 建立可綁定的 shader object；CreateInputLayout 依 VS input signature 驗證 IA layout。三者分別是「程式編譯」、「shader object 建立」、「輸入資料格式契約」，不可混為一個 GPU pipeline stage。shader object 建立時不執行 VS/PS；shader 只在相應 draw 的 pipeline work 中被執行。
+
+### 9.5 Draw sequence
 
 每次有效 render：
 
-1. 如 revision changed 或 upload invalid，完成 staging、Map/WRITE_DISCARD/copy/Unmap。
-2. 綁定 RTV/DSV、viewport；ClearRenderTargetView 與 ClearDepthStencilView。
-3. Board pass：InputLayout、VB、TRIANGLESTRIP、VS/PS、CB、state；`Draw(4,0)`。
-4. Cube pass：InputLayout、slot0 Cube VB、slot1 Instance VB、IndexBuffer R16_UINT、TRIANGLELIST、VS/PS、CB、raster/depth state。
-5. `DrawIndexedInstanced(36, instance_count, 0, 0, 0)`。
-6. `Present(1,0)`。
-7. 只有整個 render 成功後，host 才清除 redraw pending。
+1. revision 改變時先 staging、Map/WRITE_DISCARD/copy/Unmap。
+2. 綁定 RTV/DSV 與 viewport；ClearRenderTargetView、ClearDepthStencilView。
+3. Board pass：board InputLayout/VB、TRIANGLESTRIP、board VS/PS、Scene CB 與固定 state；Draw(4,0)。
+4. Cube pass：cube InputLayout、slot 0 Cube VB、slot 1 Instance VB、R16 index buffer、TRIANGLELIST、cube VS/PS、Scene CB 與 raster/depth/blend state。
+5. DrawIndexedInstanced(36, instance_count, 0, 0, 0)。
+6. Present(1,0)。
 
-`Draw`、`DrawIndexedInstanced`、Clear、IA/VS/PS/RS/OM Set methods 回傳 void，不能對它們檢查 HRESULT。Map、Create*、ResizeBuffers、Present 等回傳 HRESULT 的 API 必須檢查並保存原始值。
-
-Revision gate 只跳過 CPU instance rebuild 與 GPU instance upload；不能在 flip-discard back buffer 上因 revision 未變就跳過完整 draw。視窗 expose、restore、resize 等都可能需要重畫。
+Draw/DrawIndexedInstanced、Clear、IA/VS/PS/RS/OM Set methods 回傳 void，不檢查 HRESULT；Map、Create*、ResizeBuffers、Present 等 HRESULT API 必須檢查。Revision gate 只跳過 instance rebuild/upload；flip-discard back buffer 仍須完整重畫。Expose、restore、resize 即使 GameState revision 未變也要 render。
 
 ---
 
-## 10. 從 D3D API 到 GPU 的工作分層
+## 10. D3D11 calls、runtime/driver 與 GPU pipeline 的推論
 
-### 10.1 概念路徑
+### 10.1 從應用程式到硬體的層次
 
-本程式不直接寫 GPU registers 或 Intel command packets。概念路徑：
+```
+GameState (CPU)
+  └─ NEXT-chain traversal → CubeInstance staging (CPU)
+       └─ Map / memcpy / Unmap
+            └─ D3D11 immediate context state + Draw calls
+                 └─ D3D11 runtime / vendor UMD
+                      └─ WDDM kernel scheduling / memory residency
+                           └─ GPU command processing
+                                ├─ IA: vertex/index/instance fetch
+                                ├─ VS: vertex transformation
+                                ├─ clipping / primitive setup
+                                ├─ rasterization
+                                ├─ PS: pixel shading
+                                └─ depth / blend / render-target write
+                                     └─ DXGI Present → DWM/display
+```
 
-1. C host 呼叫 D3D11/DXGI COM API。
-2. D3D11 runtime 驗證 API state/resource usage，追蹤 context state。
-3. 廠商 User-Mode Driver（UMD）將 runtime/driver state 與 draw request 轉為硬體可執行的命令和資源描述。
-4. WDDM kernel-mode components 負責 GPU scheduling、memory residency 與提交/同步等作業系統層責任。
-5. GPU command streamer 取得工作；vertex fetch 讀取 vertex/index/instance stream。
-6. Haswell PRM 將 3D pipeline 的相關硬體單元分為 VF（含 input assembly）、VS、CLIP、SF（primitive setup）及 WM（scan conversion 並派送 PS threads）等 stage；Pixel Shader thread 執行 API shader 程式，結果再交由後續 depth/color/pixel-backend 處理。這些是 Haswell 文件中的硬體命名，不是 D3D API 對所有 GPU 廠牌規定的固定物理配置。
-7. DXGI Present 與 DWM/display scheduling 負責將已完成的 back buffer 納入顯示流程。
+這是概念責任圖，不是所有 GPU 的固定物理拓樸。應用程式呼叫 D3D11 API，不直接寫 GPU registers 或 Intel command packets。Runtime/UMD 會維護/驗證 resource 與 context state，並將 draw/state 轉為廠商可執行的工作；WDDM 負責 OS 層 scheduling、residency、提交與同步。驅動可延遲、批次化或重排底層工作，因此「一次 Set API = 一個硬體命令」不是可用的推論。
 
-這是 API 與 GPU pipeline 的概念圖，不代表每個廠商 driver 的內部實作順序或同步細節都相同。Windows D3D11 driver 的 private data structures、command packets 與 memory placement 不是本應用程式可依賴的 ABI。
+### 10.2 D3D11 functions 與 pipeline stage
 
-### 10.2 本 workload 的硬體對應
+| 函式／結構 | 所在層級 | 對 pipeline 的作用／理由 |
+|---|---|---|
+| ID3D11Device | resource/object factory | 建立 buffer、shader、input layout、view、state object；本身不是 pipeline stage |
+| ID3D11DeviceContext | command/state interface | 保存 graphics pipeline state 並接收 draw/clear/map 等操作 |
+| ID3D11Buffer + D3D11_BUFFER_DESC | resource description | 描述 buffer 大小、usage、bind 與 CPU access；BindFlags 表明可能用在哪個 stage |
+| D3D11_SUBRESOURCE_DATA | initial data input | CreateBuffer 時提供初始 bytes；不是長期 GPU resource |
+| ID3D11InputLayout + D3D11_INPUT_ELEMENT_DESC | IA | 將 byte offsets/formats/slots/classification 對應 VS input signature |
+| IASetVertexBuffers | IA | 綁 vertex/instance streams；stride/offset 與 step rate 影響 fetch |
+| IASetIndexBuffer | IA | 綁 index stream；index format 決定索引寬度 |
+| IASetPrimitiveTopology | IA | 決定頂點/index 組成 primitive 的方式 |
+| ID3D11VertexShader | VS | 對每個被處理 vertex 執行 vertex shader；instancing 令 instance data 在同一 draw 中變化 |
+| ID3D11PixelShader | PS | 對 rasterizer 產生的 pixel/fragment work 執行 pixel shader |
+| VSSetConstantBuffers／PSSetConstantBuffers | VS/PS resource binding | 提供 shader constants；只綁定，不會自行啟動 shader |
+| D3D11_VIEWPORT／RSSetViewports | RS | 將 clip/NDC coordinates 映射至 render-target viewport |
+| ID3D11RasterizerState／RSSetState | RS | 控制 culling、fill mode、depth clipping 等 |
+| ID3D11RenderTargetView | OM output | 指向可寫 render target subresource |
+| ID3D11DepthStencilView | OM output | 指向 depth/stencil attachment |
+| OMSetRenderTargets | OM | 綁定 render targets 與 depth/stencil view |
+| ID3D11DepthStencilState | OM | 控制 depth/stencil test 與寫入 |
+| ID3D11BlendState | OM | 控制 shader output 如何與 render-target 已有值合成 |
+| DrawIndexedInstanced | draw submission | 以 index stream + vertex streams 產生多個 instances 的 graphics workload |
+| Map/Unmap | resource CPU access | 對 resource subresource 建立/結束 CPU mapping；不是 shader stage |
+| Present | DXGI/display | 將 swap-chain buffer 送入 presentation 流程；不屬於 3D shader pipeline |
 
-| 應用程式工作 | GPU/OS 工作概念 |
-|---|---|
-| game_step、16-bit board lookup、NEXT-chain update | CPU，與 GPU pipeline 無關 |
-| instance staging + Map/Unmap | runtime/UMD 管理 CPU 可寫 resource 與 GPU 可讀資料可見性 |
-| IASet* + DrawIndexedInstanced | pipeline input state、command submission |
-| Cube VS | vertex processing |
-| clipping/primitive setup | primitive processing |
-| rasterization | pixel coverage generation |
-| Board/Cube PS | fragment/pixel shading |
-| depth/color output | depth test 與 render target writes |
-| Present | DXGI、DWM 與顯示節奏 |
+### 10.3 ReactOS/Wine 的可驗證內部映射
 
-對 Haswell HD Graphics 4400，可用 Intel 公開 PRM 理解該代 GPU stage 名稱，再用 Mesa 公開 i965/Crocus source 了解 Linux driver 的 state preparation、vertex upload 與 draw submission 分層。這些材料不是 Windows Intel UMD 原始碼，不得把 Mesa function、packet 或 memory model 說成 Windows D3D11 driver 的事實。
+ReactOS 的 dll/directx/wine/d3d11/device.c 提供可逐函式查核的 wrapper：
 
-### 10.3 ReactOS/Wine source 的正確用途
+- d3d11_device_CreateBuffer 呼叫 d3d_buffer_create，表明 D3D buffer interface 是由相容層的 buffer object 建立。
+- d3d11_device_context_IASetVertexBuffers 將 D3D buffer、offset、stride 填入 wined3d_stream_state，再呼叫 wined3d_device_context_set_stream_sources。這支持「IASetVertexBuffers 更新 stream-source state」的解讀。
+- IASetIndexBuffer 把 buffer/format/offset 交給 wined3d_device_context_set_index_buffer；IASetPrimitiveTopology 將 topology 轉成 primitive type。
+- VSSetShader／PSSetShader 將 D3D shader object 對應到 WINED3D_SHADER_TYPE_VERTEX/PIXEL 並更新 context shader state。
+- set_constant_buffers 將 buffer/offset/size 轉成 wined3d_constant_buffer_state，分別以 shader type 設定。
+- OMSetRenderTargets 將 RTV/DSV view 轉成 WineD3D view，再更新 render-target/depth state。
+- RSSetViewports 將 D3D viewport 欄位逐項轉成 WineD3D viewport。
+- DrawIndexedInstanced 最終委派 wined3d_device_context_draw_indexed，傳入 base vertex、start index、index count、start instance 與 instance count。
+- ClearState 委派 wined3d_device_context_reset_state；這表示 reset context state，而不是清空 GPU framebuffer。
+- Map 透過 wined3d_map_flags_from_d3d11_map_type 將 map enum 轉換，再呼叫 context/resource mapping；Unmap 對應結束 mapping。
+- CreateInputLayout 將 element descriptors 與 VS bytecode 傳給 d3d_input_layout_create。
 
-ReactOS 中的 Wine D3D11 相容層可作 API 語意如何向下委派的範例：其 `ID3D11DeviceContext::Map` wrapper 將 D3D11 map type 轉成 WineD3D map flags，再呼叫 WineD3D resource/context map。這支持的結論僅是「相容層把 D3D11 API 語意映射到其下層 resource abstraction」；它不證明 Microsoft runtime 或 Intel Windows UMD 使用相同資料結構、配置策略、GPU memory placement 或 discard implementation。
+這些 wrapper 直接證實相容層的轉換與委派，不足以證明 Microsoft D3D11 runtime 的 private object layout 或 Windows UMD 的命令編碼。
 
-ReactOS/Wine source 也不能作為 Windows `WRITE_DISCARD` 無 stall、必然 renaming 或 zero-copy 的證據。實際 Windows 行為要依官方 API contract 與 target driver profiling 判斷。
+### 10.4 Haswell HD Graphics 4400 對應
 
-### 10.4 Haswell 假設與界線
+Intel Haswell PRM 將該代 3D pipeline 描述為 VF（vertex fetch/input assembly）、VS、CLIP、SF（setup/rasterization 前段）與 WM（pixel/fragment dispatch）等硬體功能單元。可將本案大致對應為：
 
-本專案參考 Intel Haswell HD Graphics 4400，但若實際測試裝置不是同一 SKU，必須記錄實際 adapter description、PCI ID、driver version、memory configuration、解析度與 refresh rate。Intel 公布的系統記憶體頻寬不是本程式獨占的 GPU 頻寬，也不是本程式 Map bandwidth 的測量值。
+1. IA vertex/index/instance streams → VF/input assembly。
+2. Cube/Board VS → VS execution。
+3. clip-space primitive → CLIP。
+4. primitive setup、viewport/cull 與 coverage generation → SF/rasterization-related work。
+5. Board/Cube PS → pixel shader threads，由 WM 相關機制派送。
+6. depth/stencil、blend 與 render-target write → 後續 pixel backend/output path。
 
----
+這是依 Haswell PRM 的硬體功能名稱作的近似對應；不同硬體版本可能將功能拆分、合併或以不同名稱實現。D3D11 stage 是 API programming model，不保證與晶片內部單元一對一。
+
+### 10.5 推論可信度與尚未證實事項
+
+| 推論 | 信心 | 理由／界線 |
+|---|---|---|
+| IASet* 更新 IA input state | 高 | ReactOS wrapper 明確更新 stream/index/declaration/topology state；亦符合 D3D API 契約 |
+| DrawIndexedInstanced 使用 index + vertex/instance streams | 高 | wrapper 將 index/instance 參數傳入下層 indexed draw；API 定義明確 |
+| VS 在 rasterization 前處理 vertex，PS 處理 rasterized pixel work | 高 | D3D pipeline programming model 與 Haswell PRM stage 描述一致 |
+| WRITE_DISCARD 可能使用 resource renaming 降低 hazard | 中 | 合理的 driver 實作策略，但非 API 保證；ReactOS wrapper 不能證明 Windows UMD 的策略 |
+| 每個 D3D call 對應單一硬體 packet | 不採用 | runtime/UMD 可批次化、延遲或重排，沒有公開證據支持一對一映射 |
+| Windows Intel UMD 使用與 WineD3D 相同的 object/struct/command path | 不採用 | WineD3D 是另一套相容層實作，不能外推私有 Windows driver |
+
+**非官方反編譯資料限制：**目前工作上下文與此 repository 可查核內容中，沒有提供可識別的反編譯專案、binary、版本、符號、函式位址或反編譯 listing。因此本次不能誠實宣稱已比對「非官方反編譯結果」，也不會虛構反編譯函式名稱或把推測包裝成反編譯證據。本文先以可重現的 ReactOS/Wine source、Microsoft API contract 與 Intel PRM 建立合理模型；若後續提供特定反編譯來源，可再逐函式交叉驗證。
+
+### 10.6 來源邊界
+
+ReactOS/Wine source 是 D3D11 API compatibility implementation；Mesa i965/Crocus 是 Linux graphics driver；Intel PRM 是特定 GPU generation 的硬體架構文件。三者可用於理解 API wrapper、公開 driver 工作分層與硬體 stage 概念，不能單獨證明 Windows 原生 runtime/Intel UMD 的私有結構、memory placement、command packet、同步或效能行為。任何性能結論仍須在目標 Windows/HD 4400 driver 上實測。
 
 ## 11. Workload-driven optimization 與量測
 
@@ -1123,6 +1161,30 @@ Microsoft Learn（頁面未列個人作者；發布者 Microsoft）：
 31. **ReactOS, `dll/directx/wine/wined3d/resource.c`**（WineD3D resource implementation）  
     https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/wined3d/resource.c  
     用途：了解 WineD3D dynamic resource 與 mapping abstraction；不可推導 Microsoft driver 內部行為。
+
+### 16.3.1 ReactOS/Wine D3D11 wrapper 與 resource mapping
+
+以下均為 ReactOS repository 中 Wine D3D11 compatibility layer 的 source，屬於開源相容層證據，不是 Microsoft Windows runtime/Intel UMD source。固定版本以 ReactOS commit aa58d0ff3de0e748917c83f99dd50919937ee83b 為準：
+
+32. **ReactOS, dll/directx/wine/d3d11/device.c**，Wine D3D11 device/context wrapper。  
+    https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/d3d11/device.c  
+    用途：CreateBuffer、CreateInputLayout、shader creation、Map/Unmap、IA/VS/PS/OM/RS state setters、DrawIndexedInstanced 與 ClearState 的 wrapper/委派路徑。
+
+33. **ReactOS, dll/directx/wine/d3d11/buffer.c**，Wine D3D11 buffer implementation。  
+    https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/d3d11/buffer.c  
+    用途：D3D buffer object 與 WineD3D buffer/resource mapping 的實作邊界。
+
+34. **ReactOS, dll/directx/wine/d3d11/utils.c**，Wine D3D11 utility conversions。  
+    https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/d3d11/utils.c  
+    用途：D3D11 map enum 與 WineD3D map flags 的轉換。
+
+35. **ReactOS, dll/directx/wine/d3d11/shader.c**，Wine D3D11 shader objects。  
+    https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/d3d11/shader.c  
+    用途：D3D shader object 與下層 WineD3D shader object 的關係。
+
+36. **ReactOS, dll/directx/wine/wined3d/resource.c**，WineD3D resource abstraction。  
+    https://github.com/reactos/reactos/blob/aa58d0ff3de0e748917c83f99dd50919937ee83b/dll/directx/wine/wined3d/resource.c  
+    用途：resource map/unmap 向 WineD3D context 委派的路徑。
 
 ### 16.4 Intel / Mesa / 同儕審查學術資料
 
