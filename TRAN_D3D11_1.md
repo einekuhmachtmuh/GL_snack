@@ -60,6 +60,8 @@ NEXT 欄位可表示 14-bit 數值 0..16383。0 保留為 null，因此有效下
 typedef struct Cell { uint8_t x; uint8_t z; } Cell;
 ```
 
+_Static_assert(sizeof(uint16_t) == 2, "board cell must be 16 bits");
+
 Board 佔 BOARD_CELLS * sizeof(uint16_t) bytes；目前 35 × 27 = 945 格，故為 1,890 bytes。Board index 使用 row-major：index = z * BOARD_W + x。
 
 ## 2. Board cell encoding 與 helper 契約
@@ -114,15 +116,15 @@ if (encoded != 0u) {
 
 ### 3.2 更新規則
 
-令 old_head=head_index、old_tail=tail_index，新頭格為 next_index。
+令 old_head=head_index、old_tail=tail_index，新頭格為 next_index。所有 collision 與格式驗證必須在任何 word 寫入前完成。
 
 **一般移動、不成長：**
-1. 先完成 bounds 與 collision validation；若 next cell 是蛇節，只允許它等於 old_tail。
-2. length>1 時，先讀取 old tail word 的 NEXT，解碼為 new_tail_index；successor 必須存在。
-3. 清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
+1. 若 length>1，先讀取 old tail word 的 NEXT，解碼並保存 new_tail_index；它必須存在且小於 BOARD_CELLS。
+2. 若 length==1，old head 同時是 old tail：將原 head word 清為 0，再將 next cell 設為 SNAKE、NEXT=null，並令 head_index=tail_index=next_index。不得建立舊 head 到新 head 的 link。
+3. 若 length>1，清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
 4. 將 old head 的 NEXT 設為 next_index+1，保留 old head 的 SNAKE flag。
 5. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 0。
-6. 更新 head_index=next_index；length>1 時 tail_index=new_tail_index，length=1 時 tail_index=head_index；length 不變。
+6. 更新 head_index=next_index、tail_index=new_tail_index；length 不變。
 
 **成長：**
 1. 舊 tail 不釋放，tail_index 不變。
@@ -130,9 +132,6 @@ if (encoded != 0u) {
 3. 將 berry cell 的 BERRY 清除、SNAKE 設定，NEXT 設為 0。
 4. 更新 head_index=next_index、length++。
 5. 完成鏈與 board 更新後再產生下一顆 berry。
-
-**長度為 1：**
-一般移動時 old head 同時是 old tail。先將原 head word 清為 0，再把 next cell 設為新 head，並同步更新 head_index 與 tail_index。不可留下 old head link。
 
 **滿容量：**
 當 length==BOARD_CELLS 時，所有格都是蛇節，不可能有 berry。一般移動只能在 next_index==old_tail 時合法；先保存 old tail 的 NEXT，再清除舊 tail、將舊 head 指向 next_index，最後把 next_index 設為新 head。tail_index 更新為先前保存的 successor。成長不可能發生。
@@ -255,24 +254,22 @@ void game_reset(GameState *g, uint32_t seed)
 
 ### 4.5 每 tick 更新順序
 
-每 tick 必須視為一筆不可留下半套路徑/board 更新的交易：
+每 tick 必須視為一筆不可留下半套鏈結/board 更新的交易：
 
 1. 若不是 GAME_RUNNING，返回。
 2. 取得 candidate direction：有 pending input 就使用該方向，否則沿用目前方向。確認其有效且不是反方向。
-3. 由目前 head 與 candidate direction 計算 next cell；先檢查 bounds，禁止 `uint8_t` wraparound。
-4. 讀取 next cell word；若 SNAKE/BERRY 同時為 1，或 NEXT 欄位違反狀態規則，視為狀態損毀，停止遊戲並記錄錯誤，不更新 board。
-5. `will_grow = game_cell_is_berry(target_word)`。
-6. 若 target word 有 SNAKE flag，只允許 `!will_grow && next_index == old_tail_index`；其他情況 GAME_OVER，不更新 board。
-7. 保存 old tail word、old tail successor、old head index 與 old length，之後才進入 commit。
-8. 若不成長，依第 3.2 節規則清除 old tail 的 SNAKE/NEXT；length=1 必須走獨立分支。
-9. 將 old head 的 NEXT 設為 next_index+1，並將 next cell word 設為 SNAKE、NEXT=null。
-10. 成長時 `length++`；一般移動不變。一般移動以保存的 old-tail successor 更新 tail_index。
-11. 更新當前 direction，清除已消耗的 pending input。
-12. 若成長，套用速度遞增規則，然後在 16-bit board 完成更新後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON、`has_berry=0`。
-13. 所有視覺狀態完成後，只增加一次 `render_revision`。
-14. Debug/Test 執行 `game_validate_invariants`。
+3. 由 head_index 轉成 Cell，計算 next Cell；先檢查 bounds，禁止 uint8_t wraparound，再轉成 next_index。
+4. 讀取 target_word。若 SNAKE/BERRY 同時為 1，或非蛇格的 NEXT 非 0，視為狀態損毀並停止；不得開始 commit。
+5. will_grow = game_cell_is_berry(target_word)。
+6. 若 target_word 有 SNAKE flag，只允許 !will_grow 且 next_index==tail_index；其他情況 GAME_OVER，不修改 board。
+7. 若 length>1，先保存 old tail word 並解碼 old_tail_successor；驗證 successor 存在且在 bounds 內。若 length==1，不解碼 successor。
+8. Commit 一般移動或成長，嚴格依第 3.2 節順序更新 NEXT 與 flags。不得在碰撞驗證前改動任何 board word。
+9. 更新 direction，清除已消耗的 pending input。
+10. 若成長，套用速度遞增規則，並在 board 更新完成後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON、has_berry=0。
+11. 所有視覺狀態完成後，只增加一次 render_revision。
+12. Debug/Test 執行 game_validate_invariants。
 
-對於失敗的 bounds/collision 判定，NEXT chain 與 16-bit board 不得修改。GAME_OVER 狀態是遊戲狀態變更；若日後加入畫面文字/overlay，須明確定義對應 render invalidation。
+對於 bounds/collision/格式驗證失敗，board、head_index、tail_index 與 length 不得修改。GAME_OVER 狀態是遊戲狀態變更；若日後加入畫面文字/overlay，須明確定義對應 render invalidation。
 
 ### 4.6 速度規則
 
@@ -689,7 +686,7 @@ Revision gate 只跳過 CPU instance rebuild 與 GPU instance upload；不能在
 
 | 應用程式工作 | GPU/OS 工作概念 |
 |---|---|
-| game_step、Board lookup、Cell ring update | CPU，與 GPU pipeline 無關 |
+| game_step、16-bit board lookup、NEXT-chain update | CPU，與 GPU pipeline 無關 |
 | instance staging + Map/Unmap | runtime/UMD 管理 CPU 可寫 resource 與 GPU 可讀資料可見性 |
 | IASet* + DrawIndexedInstanced | pipeline input state、command submission |
 | Cube VS | vertex processing |
@@ -730,7 +727,7 @@ ReactOS/Wine source 也不能作為 Windows `WRITE_DISCARD` 無 stall、必然 r
 
 ### 11.2 Reset 清零
 
-Game reset 的清零量只有幾 KB 且低頻發生。標準 `memset` 是正確 baseline；不要為 237-byte board 或約 2 KB GameState 寫 x86_64 專用清零指令。若日後 profiling 顯示 reset latency 真是使用者可觀察瓶頸，先量測 reset 本身和其呼叫頻率，再檢查 compiler output/UCRT routine，而不是直接假設 AVX2/REP STOS 更快。
+Game reset 的清零量只有幾 KB 且低頻發生。標準 `memset` 是正確 baseline；不要為 1,890-byte board 或約 2 KB GameState 寫 x86_64 專用清零指令。若日後 profiling 顯示 reset latency 真是使用者可觀察瓶頸，先量測 reset 本身和其呼叫頻率，再檢查 compiler output/UCRT routine，而不是直接假設 AVX2/REP STOS 更快。
 
 ### 11.3 CPU/GPU profiling
 
@@ -787,7 +784,7 @@ GL_snack/
 
 ### 12.2 Header boundaries
 
-- `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；定義 Cell、（已移除 SnakePath；蛇鏈儲存於 board NEXT 欄位）、Board/Game enums、GameState 與純 C API。不可 include Windows/D3D/DXGI。
+- `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；定義 Cell、16-bit board cell constants、Board/Game enums、GameState 與純 C API。不可 include Windows/D3D/DXGI。
 - `math3d.h`：只定義 Vec3/Mat4 與純數學 API。
 - `renderer_d3d11.h`：定義 COM-owning Renderer、GPU ABI structs、renderer functions。
 - `main_win32.c`：定義 App、WndProc、QPC/message loop。
@@ -892,7 +889,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - 禁止直接反向。
 - 同 tick 多個方向事件符合 first-valid-input-wins。
 - Berry 只會出現在 EMPTY 格。
-- 吃 berry 後 board/ring/berry 更新順序正確。
+- 吃 berry 後 board/chain/berry 更新順序正確。
 - 最後一格被蛇佔用時 GAME_WON，不進入無限重抽。
 - GAME_OVER/GAME_WON/PAUSED 不再執行移動。
 - reset 完整重建初始狀態，revision 一定不同於 reset 前值（除保留的 0 invalid 值外）。
@@ -908,7 +905,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - collision/win tick；
 - reset 後狀態與 revision 行為。
 
-用固定 seed 執行大量隨機合法方向序列。失敗時輸出 seed 和方向序列，確保可以重現。這是驗證 ring index、tail exception、growth 等 corner cases 的關鍵測試。
+用固定 seed 執行大量隨機合法方向序列。失敗時輸出 seed 和方向序列，確保可以重現。這是驗證 NEXT 編碼、tail exception、growth 等 corner cases 的關鍵測試。
 
 ### 13.5 Host tests
 
@@ -966,11 +963,9 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 ## 15. 明確禁止的設計退化
 
 - 不恢復 turn-run chain 作為正式路徑資料。
-- 不同時保存 Cell ring 與第二份正式蛇身路徑 cache。
 - 不讓 renderer/GPU buffer 成為遊戲狀態真實來源。
-- 不得另存 Cell ring 或第二份正式蛇身路徑 cache；board cell NEXT chain 是唯一蛇身拓撲來源。
-- 不得恢復獨立 2-bit occupancy map；flags 與 NEXT 必須共存於單一 16-bit cell word。
-- 不用 2-bit 16-bit board 取代 Cell ring 的有序路徑用途。
+- board cell NEXT chain 是唯一蛇身拓撲來源；不得另存 Cell ring 或第二份正式蛇身路徑 cache。
+- 不得恢復獨立 occupancy map；flags 與 NEXT 必須共存於單一 16-bit cell word。
 - 不使用 C bit-field 定義 16-bit board cell layout；必須使用明確 mask/shift。
 - 不略過 tail exception 的 growth 差異。
 - 不使用全域 rand/srand 或 modulo-biased berry selection。
