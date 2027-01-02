@@ -22,188 +22,142 @@
 
 ### 1.2 最終資料模型
 
-採用兩個互相驗證、用途不同的資料表示：
+採用單一 **16-bit-per-cell board**，不再保存獨立的 2-bit occupancy map 或 NEXT-linked chain。每格是一個 uint16_t：
 
-1. **2-bit Board map：** 每格 2 bits，記錄 EMPTY、SNAKE、BERRY；碰撞查詢與空格搜尋使用它。
-2. **Cell circular ring：** 固定容量 945 個 `Cell`，依邏輯順序保存 tail 到 head 的每格座標；渲染與蛇身路徑迭代使用它。
+| Bits | 欄位 | 意義 |
+|---|---|---|
+| 0 | SNAKE | 此格是否被蛇佔據 |
+| 1 | BERRY | 此格是否被 berry 佔據 |
+| 2..15 | NEXT | 蛇鏈下一格的編碼 index；0 表示 null，非 0 值代表實際 board index + 1 |
 
-這是刻意的冗餘，不是兩份互不相干的遊戲狀態。Board map 負責快速 occupancy lookup；Cell ring 負責保持蛇身拓撲與順序。每次成功移動後必須同步更新，並由 invariant tests 證明一致。
+蛇鏈方向固定為 **tail → … → head**。每個蛇節的 NEXT 指向下一個更靠近 head 的蛇節；head 的 NEXT=0。GameState.head_index 與 tail_index 保存實際零起算 board index。
 
-### 1.3 蛇身資料結構的重新核驗
+這讓 occupancy、berry 與蛇身拓撲共用同一個 16-bit cell。蛇節座標不另存 ring；遍歷時從 tail index 沿 NEXT 解碼至 head。一般移動只需更新尾端/頭端少數 cell words。
 
-Board constants 必須先於任何以 `BOARD_CELLS` 宣告的固定陣列：
+### 1.3 16-bit cell layout 與 board 容量
 
 ```c
 enum {
     BOARD_W = 35,
     BOARD_H = 27,
-    BOARD_CELLS = BOARD_W * BOARD_H, /* 945 */
-    BOARD_CELLS_PER_BYTE = 4,
-    BOARD_BYTES = (BOARD_CELLS + 3) / 4 /* 237 */
+    BOARD_CELLS = BOARD_W * BOARD_H,
+    BOARD_CELL_BYTES = 2,
+    CELL_SNAKE_MASK = 0x0001u,
+    CELL_BERRY_MASK = 0x0002u,
+    CELL_NEXT_SHIFT = 2u,
+    CELL_NEXT_MASK = 0xFFFCu
 };
-
-typedef struct Cell {
-    uint8_t x; /* 0..34 */
-    uint8_t z; /* 0..26 */
-} Cell;
-
-typedef struct SnakePath {
-    Cell cells[BOARD_CELLS]; /* 固定容量 945 */
-    uint16_t head_index;     /* ring 中 head 的實體 index */
-    uint16_t length;         /* 有效蛇節數，1..945 */
-} SnakePath;
+_Static_assert(BOARD_W > 0 && BOARD_H > 0, "board dimensions must be positive");
+_Static_assert(BOARD_CELLS <= 0x3FFF, "board cell count exceeds 14-bit next-index capacity");
+_Static_assert(BOARD_W <= 256 && BOARD_H <= 256, "Cell coordinates must fit uint8_t");
 ```
 
-在這個棋盤上，`Cell` 為 2 bytes，完整 ring 為 945 × 2 = 1,890 bytes。固定容量 `uint16_t` turn-run chain 以 944 個 run 計算是 1,888 bytes，兩者只差 2 bytes。故不能再宣稱 run-chain 能明顯節省目前版本的路徑記憶體。
+NEXT 欄位可表示 14-bit 數值 0..16383。0 保留為 null，因此有效下一格編碼為 1..16383，對應實際 board index 0..16382。故 BOARD_CELLS 最大為 2^14-1 = 16383，不能設為 16384。此限制由編譯期 _Static_assert 強制。
 
-本規格選擇 Cell ring 的原因是其語意直接：移動時只改 head index 和必要的 tail/length；渲染可直接讀出每格座標，不需解碼 run direction/steps。這是可維護性與實作簡化決策，不是已證明的 CPU 加速。兩種結構的執行時間仍須 benchmark；本專案不得以理論複雜度或記憶體相差 2 bytes 宣稱性能勝出。
+座標仍可用 2-byte Cell 作為 API/renderer 暫存型別，但它不是第二份蛇身儲存結構：
 
-### 1.4 固定容量政策
+```c
+typedef struct Cell { uint8_t x; uint8_t z; } Cell;
+```
 
-`BOARD_CELLS=945` 是遊戲設計容量。若未來改成可變棋盤，必須重新檢查：
-- `uint8_t` 座標要求每一維不大於 256。
-- `uint16_t` ring index/length 足以表示當前 945 格；若容量擴大至超過 65,535，須升級型別。
-- board packed array、renderer instance count、`D3D11_BUFFER_DESC::ByteWidth`、viewport 與 world-space mapping 必須同步調整。
+Board 佔 BOARD_CELLS * sizeof(uint16_t) bytes；目前 35 × 27 = 945 格，故為 1,890 bytes。Board index 使用 row-major：index = z * BOARD_W + x。
 
-舊 run-code 的 10-bit steps 限制已不再存在；不得將 1,024 格上限說成 Cell ring 的必要條件。是否把 1,024 保留為產品容量上限，是獨立的產品政策，不是 CPU 或 D3D11 的限制。
+## 2. Board cell encoding 與 helper 契約
 
----
-
-## 2. Board map
-
-### 2.1 常數與狀態
+### 2.1 16-bit word 格式
 
 ```c
 typedef struct GameState GameState;
-
-typedef enum CellState {
-    CELL_EMPTY = 0,
-    CELL_SNAKE = 1,
-    CELL_BERRY = 2,
-    CELL_INVALID = 3
-} CellState;
+typedef uint16_t BoardCell;
+#define BOARD_CELL_SNAKE_MASK ((uint16_t)0x0001u)
+#define BOARD_CELL_BERRY_MASK ((uint16_t)0x0002u)
+#define BOARD_CELL_NEXT_SHIFT 2u
+#define BOARD_CELL_NEXT_MASK  ((uint16_t)0xFFFCu)
 ```
 
-每格使用 2 bits：
+- bit 0 是 SNAKE flag；bit 1 是 BERRY flag。
+- (word & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT 是 NEXT 編碼。
+- NEXT 編碼 0 是 null；非 0 編碼 n 對應實際 board index n-1。
+- 有效狀態不可同時設定 SNAKE 與 BERRY。
+- 非蛇格的 NEXT 必須為 0；head 的 NEXT 也必須為 0。
+- 編碼前必須確認 next_index < BOARD_CELLS，再儲存 next_index+1。
 
-| 編碼 | 狀態 |
-|---|---|
-| `00` | EMPTY |
-| `01` | SNAKE |
-| `10` | BERRY |
-| `11` | INVALID，保留值，不得出現在有效狀態 |
-
-945 cells × 2 bits = 1,890 bits = 237 bytes。最後一個 byte 只有低 2 bits 對應最後一格；其餘高 6 bits 固定為 0。
-
-### 2.2 位元配置
-
-座標先 bounds-check，再採 row-major index：
-
-```c
-index = (uint16_t)((uint16_t)cell.z * BOARD_W + cell.x);
-byte_index = index >> 2;
-shift = (index & 3u) * 2u;
-mask = (uint8_t)(3u << shift);
-
-value = (board[byte_index] >> shift) & 3u;
-
-board[byte_index] =
-    (uint8_t)((board[byte_index] & (uint8_t)~mask)
-            | ((uint8_t)value_to_write << shift));
-```
-
-每 byte 由最低到最高 bits 分別儲存 index 0、1、2、3。禁止用 C bit-field 作為這個儲存格式；bit-field 的配置順序、allocation unit 和 alignment 不適合作為本專案明確可測試的 byte layout。
-
-### 2.3 Board helper 契約
-
-所有操作封裝在 `game.c` private helpers，其他模組不可手寫 shift/mask：
+### 2.2 Index 與 NEXT helpers
 
 ```c
 static bool game_cell_in_bounds(Cell c);
-static uint16_t game_cell_index(Cell c); /* 只接受已通過 bounds check */
-static CellState game_board_get(const GameState *g, Cell c);
-static void game_board_set(GameState *g, Cell c, CellState state);
+static uint16_t game_cell_index(Cell c);
+static Cell game_index_to_cell(uint16_t index);
+static uint16_t game_cell_next_decode(uint16_t word);
+static uint16_t game_cell_next_encode(uint16_t next_index);
+static bool game_cell_is_snake(uint16_t word);
+static bool game_cell_is_berry(uint16_t word);
 static void game_board_clear(GameState *g);
 ```
 
-- 座標未通過 bounds check 前，不得計算 index 或讀寫 board。
-- `game_board_set` 只接受 EMPTY、SNAKE、BERRY；INVALID 只能由損毀/測試注入。
-- 最後一 byte 的 unused bits 每次更新都必須保持 0。
-- 遊戲核心與 renderer 由主執行緒依序存取 GameState；不使用 `volatile` 假裝具備 thread safety。
+NEXT decode 只有在欄位非 0 時才可使用；encode 要求 next_index < BOARD_CELLS，回傳 (next_index+1)<<2。所有 helper 封裝在 game.c。座標未通過 bounds check 前，不得計算 index 或讀寫 board。更新 flags 時必須保留其他有效欄位；清除蛇尾時同時清除 SNAKE 與 NEXT，不能留下 stale link。
 
----
+## 3. Snake linked chain stored in board cells
 
-## 3. Snake Cell ring
+### 3.1 Chain order 與 index
 
-### 3.1 邏輯順序與 index
-
-`head_index` 指向最新 head。有效蛇身從 tail 到 head 連續佔據 ring 的 `length` 個邏輯位置。
+蛇鏈由 tail 指向 head。每個蛇節的 NEXT 欄位儲存下一個蛇節的 index+1；tail 的 NEXT 指向第二節，head 的 NEXT 為 null（0）。GameState 保存實際零起算的 tail_index、head_index 與 length。
 
 ```c
-tail_index =
-    (head_index + BOARD_CELLS - (length - 1u)) % BOARD_CELLS;
+uint16_t encoded = (board[index] & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT;
+if (encoded != 0u) {
+    uint16_t next_index = (uint16_t)(encoded - 1u);
+}
 ```
 
-讀取第 `i` 節（`i=0` 是 tail，`i=length-1` 是 head）：
-
-```c
-physical_index = (tail_index + i) % BOARD_CELLS;
-cell = cells[physical_index];
-```
-
-實作可用小型 `ring_next(index)` helper 遞增並在到達 `BOARD_CELLS` 時歸零，避免每節都做除法；這只是減少索引運算，不應宣稱為顯著性能優化。容量是編譯期常數，編譯器也可能自行簡化 `% BOARD_CELLS`。
+遍歷時先讀取目前 cell 的 NEXT 編碼，再解碼下一格。恰好遍歷 length 節後必須抵達 head_index，且 head 的 NEXT 必須為 0。任何非零 NEXT 解碼後都必須小於 BOARD_CELLS。
 
 ### 3.2 更新規則
 
-令 `new_head_index = ring_next(old_head_index)`。
+令 old_head=head_index、old_tail=tail_index，新頭格為 next_index。
 
 **一般移動、不成長：**
-1. 先完成 bounds 與 collision validation。
-2. 取得舊 tail cell。
-3. 將舊 tail 對應的 board state 設為 EMPTY；若 next cell 正是舊 tail，後續仍會把該格重新設成 SNAKE。
-4. 將 `new_head_index` 寫入 `next_cell`，並將它設為新的 head。
-5. `length` 保持不變；tail 由 head index/length 自動推導，因此邏輯上前進一格。
+1. 先完成 bounds 與 collision validation；若 next cell 是蛇節，只允許它等於 old_tail。
+2. length>1 時，先讀取 old tail word 的 NEXT，解碼為 new_tail_index；successor 必須存在。
+3. 清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
+4. 將 old head 的 NEXT 設為 next_index+1，保留 old head 的 SNAKE flag。
+5. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 0。
+6. 更新 head_index=next_index；length>1 時 tail_index=new_tail_index，length=1 時 tail_index=head_index；length 不變。
 
 **成長：**
-1. 舊 tail 不釋放。
-2. 新 head 寫入 ring 的下一個 slot。
-3. `length++`。
-4. 原 berry 格由 BERRY 改為 SNAKE。
-5. 完成所有蛇身與 board 更新後，再產生下一顆 berry。
+1. 舊 tail 不釋放，tail_index 不變。
+2. 將 old head 的 NEXT 設為 next_index+1。
+3. 將 berry cell 的 BERRY 清除、SNAKE 設定，NEXT 設為 0。
+4. 更新 head_index=next_index、length++。
+5. 完成鏈與 board 更新後再產生下一顆 berry。
 
 **長度為 1：**
-一般移動仍以相同方式 append head、清除舊 tail，`length` 維持 1。不得留下舊 head 到新 head 的路徑邊，因為舊 head 已不是蛇節。
+一般移動時 old head 同時是 old tail。先將原 head word 清為 0，再把 next cell 設為新 head，並同步更新 head_index 與 tail_index。不可留下 old head link。
 
 **滿容量：**
-當 `length==BOARD_CELLS` 時，所有格都是蛇節，不可能有 berry。非成長移動時，`new_head_index` 恰好等於舊 tail index；只有在 `next_cell==old_tail` 的合法 tail 例外下才允許覆寫該 slot。成長在滿容量狀態不可能發生，因為不存在 BERRY cell。
+當 length==BOARD_CELLS 時，所有格都是蛇節，不可能有 berry。一般移動只能在 next_index==old_tail 時合法；先保存 old tail 的 NEXT，再清除舊 tail、將舊 head 指向 next_index，最後把 next_index 設為新 head。tail_index 更新為先前保存的 successor。成長不可能發生。
 
 ### 3.3 蛇身不變量
 
 每個有效 tick 後：
 
-1. `1 <= snake.length <= BOARD_CELLS`。
-2. `head_index < BOARD_CELLS`。
-3. 依 tail→head 遍歷恰好 `length` 個 cell；第一節為 tail，最後一節等於 head（head 可由 ring 取得，不重複儲存）。
-4. 每節座標均在 bounds 內。
+1. 1 <= length <= BOARD_CELLS。
+2. head_index < BOARD_CELLS 且 tail_index < BOARD_CELLS。
+3. 從 tail 沿 NEXT 遍歷恰好 length 節，最後一節等於 head。
+4. 每節均有 SNAKE flag，座標均在 bounds 內。
 5. 相鄰蛇節的 Manhattan distance 恰為 1。
 6. 所有蛇節座標互不重複。
-7. 每節對應 board state 均為 SNAKE。
-8. Board map 中 SNAKE 格數恰等於 `snake.length`。
-
-GameState 不再另外保存 `head_cell` 和 `tail_cell`；兩者由 ring 推導，以避免多一組可失同步的座標欄位。
+7. head 的 NEXT 為 0；每個非 head 蛇節的 NEXT 指向下一個有效蛇節。
+8. SNAKE flag 數量恰等於 length；BERRY flag 數量恰等於 has_berry。
+9. 非蛇格 NEXT 必須為 0；任何 cell 不得同時有 SNAKE 與 BERRY。
 
 ### 3.4 Renderer 讀取介面
 
 ```c
-uint16_t game_snake_copy_cells(
-    const GameState *g,
-    Cell *out,
-    uint16_t capacity);
+uint16_t game_snake_copy_cells(const GameState *g, Cell *out, uint16_t capacity);
 ```
 
-只在 `capacity >= snake.length` 且參數有效時完整複製 tail→head sequence；不修改 GameState。Renderer 以最後一節作 head，其餘作 body。不要建立另一份長期存在的 render path cache；目前 instance 數最多 945 個；若蛇長 944，唯一剩餘格可放 berry，蛇長 945 時則不可能再有 berry，每次 render revision 變更時線性建立一次 staging list 已足夠。
-
----
+只在 capacity >= g->length 且參數有效時完整複製 tail→head sequence；沿 board NEXT 遍歷並將 index 轉成 Cell，不建立第二份長期蛇身資料。Renderer 以最後一節作 head，其餘作 body。蛇佔滿 board 時不會有 berry。
 
 ## 4. GameState、遊戲規則與更新交易
 
@@ -225,8 +179,10 @@ typedef enum GameStatus {
 } GameStatus;
 
 struct GameState {
-    uint8_t board[BOARD_BYTES];
-    SnakePath snake;
+    uint16_t board[BOARD_CELLS];
+    uint16_t head_index;
+    uint16_t tail_index;
+    uint16_t length;
     Cell berry_cell;
     Direction direction;
     Direction pending_direction;
@@ -243,7 +199,7 @@ struct GameState {
 
 ### 4.2 初始狀態（新規格自行定義）
 
-- 蛇長度 3，head=(17,12)、body=(17,13)、tail=(17,14)；初始 ring 設 `cells[0]=tail`、`cells[1]=body`、`cells[2]=head`、`head_index=2`、`length=3`。
+- 蛇長度 3，head=(17,12)、body=(17,13)、tail=(17,14)；初始化 board index：tail=(17,14) → index 507，body=(17,13) → index 472，head=(17,12) → index 437；設定 board[507] NEXT=473、board[472] NEXT=438、board[437] NEXT=0，三格皆設 SNAKE；head_index=437、tail_index=507、length=3。
 - 初始方向 DIR_UP。
 - 預設速度間隔 102 ms。
 - 第一顆 berry 從 EMPTY 格等機率選取。
@@ -269,7 +225,7 @@ bool game_validate_invariants(const GameState *g);
 - `game_reset`：只對已初始化 GameState 呼叫；從舊 revision 產生新 revision，不得重設為相同 revision。
 - `game_queue_direction`：只接受有效方向；禁止目前方向的反方向；每 tick 一個 pending slot，採 first-valid-input-wins。
 - `game_step`：只處理一個 simulation tick；若非 GAME_RUNNING，立即返回。
-- `game_validate_invariants`：Debug/Test 全量檢查 board 與 ring；Release 不必每 tick 全盤掃描。
+- `game_validate_invariants`：Debug/Test 全量檢查 16-bit board 與 NEXT chain；Release 不必每 tick 全盤掃描。
 
 ### 4.4 reset 與清零
 
@@ -293,7 +249,7 @@ void game_reset(GameState *g, uint32_t seed)
 
 `game_init` 對未初始化物件不讀舊 revision：先清零並呼叫同一 initializer，最後固定設為 1。`game_reset` 僅能對已初始化物件呼叫。
 
-這個清零量只有約數 KB，且只在 restart 執行。`game_initialize_fields` 必須初始化所有非 revision 欄位，且不得自行改寫 revision；`game_reset` 在該 helper 結束後最後寫入 `next_revision`。使用標準 C `memset`，不手寫 `REP STOSQ`、SSE 或 AVX2。編譯器/UCRT 會依目標與最佳化選擇實作；沒有針對實際 UCRT64 build 的組合語言與量測，就不能聲稱手寫指令較快。reset 後必須重設所有有效 metadata、Board map、有效 ring entries、PRNG 與狀態旗標；整個 GameState 清零可讓 inactive ring slots 也有確定內容，但 correctness 不得依賴 inactive slots 的舊值。
+這個清零量只有約數 KB，且只在 restart 執行。`game_initialize_fields` 必須初始化所有非 revision 欄位，且不得自行改寫 revision；`game_reset` 在該 helper 結束後最後寫入 `next_revision`。使用標準 C `memset`，不手寫 `REP STOSQ`、SSE 或 AVX2。編譯器/UCRT 會依目標與最佳化選擇實作；沒有針對實際 UCRT64 build 的組合語言與量測，就不能聲稱手寫指令較快。reset 後必須重設所有有效 metadata 與 16-bit board cells、PRNG 與狀態旗標；整個 GameState 清零可讓 inactive ring slots 也有確定內容，但 correctness 不得依賴 inactive slots 的舊值。
 
 `render_revision` 必須改變，讓 Renderer 在下一次 render 重建 instance list。清零不是安全抹除或密碼學 zeroization。
 
@@ -304,19 +260,19 @@ void game_reset(GameState *g, uint32_t seed)
 1. 若不是 GAME_RUNNING，返回。
 2. 取得 candidate direction：有 pending input 就使用該方向，否則沿用目前方向。確認其有效且不是反方向。
 3. 由目前 head 與 candidate direction 計算 next cell；先檢查 bounds，禁止 `uint8_t` wraparound。
-4. 讀取 next cell 的 board state；`CELL_INVALID` 表示狀態損毀，停止遊戲並記錄錯誤，不更新路徑/board。
-5. `will_grow = (target_state == CELL_BERRY)`。
-6. 若 target state 是 SNAKE，只允許 `!will_grow && next_cell == old_tail`；其他情況 GAME_OVER，不更新 board/ring。
-7. 保存 old tail、old length 與 next ring index，之後才進入 commit。
-8. 若不成長，先將 old tail 對應 board state 設為 EMPTY。
-9. 將 next cell 寫為新 head slot；Board map 將 next cell 設為 SNAKE。
-10. 成長時 `length++`；一般移動不變。以更新後 ring index/length 推導 tail。
+4. 讀取 next cell word；若 SNAKE/BERRY 同時為 1，或 NEXT 欄位違反狀態規則，視為狀態損毀，停止遊戲並記錄錯誤，不更新 board。
+5. `will_grow = game_cell_is_berry(target_word)`。
+6. 若 target word 有 SNAKE flag，只允許 `!will_grow && next_index == old_tail_index`；其他情況 GAME_OVER，不更新 board。
+7. 保存 old tail word、old tail successor、old head index 與 old length，之後才進入 commit。
+8. 若不成長，依第 3.2 節規則清除 old tail 的 SNAKE/NEXT；length=1 必須走獨立分支。
+9. 將 old head 的 NEXT 設為 next_index+1，並將 next cell word 設為 SNAKE、NEXT=null。
+10. 成長時 `length++`；一般移動不變。一般移動以保存的 old-tail successor 更新 tail_index。
 11. 更新當前 direction，清除已消耗的 pending input。
-12. 若成長，套用速度遞增規則，然後在 Board map 完成更新後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON、`has_berry=0`。
+12. 若成長，套用速度遞增規則，然後在 16-bit board 完成更新後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON、`has_berry=0`。
 13. 所有視覺狀態完成後，只增加一次 `render_revision`。
 14. Debug/Test 執行 `game_validate_invariants`。
 
-對於失敗的 bounds/collision 判定，蛇身 ring 和 Board map 不得修改。GAME_OVER 狀態是遊戲狀態變更；若日後加入畫面文字/overlay，須明確定義對應 render invalidation。
+對於失敗的 bounds/collision 判定，NEXT chain 與 16-bit board 不得修改。GAME_OVER 狀態是遊戲狀態變更；若日後加入畫面文字/overlay，須明確定義對應 render invalidation。
 
 ### 4.6 速度規則
 
@@ -327,7 +283,7 @@ void game_reset(GameState *g, uint32_t seed)
 
 ### 4.7 Berry selection
 
-採兩次 board scan：
+只將 SNAKE=0 且 BERRY=0 的格視為 EMPTY；這些格的 NEXT 必須為 0。採兩次 board scan：
 
 1. 計算 EMPTY cell 數 `empty_count`。
 2. 若為 0，清除 `has_berry` 並回傳 false。
@@ -565,7 +521,7 @@ Pipeline state 固定如下：opaque blend（BlendEnable=FALSE）、depth test e
 
 只有 `render_revision` 改變或 `upload_valid==false` 時更新 instance buffer：
 
-1. 先由 Cell ring 在 CPU staging array 建立完整 instance list（tail→head；最後一節為 head），再附加 berry。
+1. 先沿 16-bit board cell 的 NEXT chain 在 CPU staging array 建立完整 instance list（tail→head；最後一節為 head），再附加 berry。
 2. 確認 `instance_count <= BOARD_CELLS`。注意蛇滿格時不會有 berry，故蛇＋berry 的總 instance 數仍不超過 945。
 3. 呼叫 `ID3D11DeviceContext1_Map(context, (ID3D11Resource *)instance_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)`。
 4. Map 成功後，將 `instance_count * sizeof(CubeInstance)` bytes memcpy 到 `mapped.pData`。
@@ -761,8 +717,8 @@ ReactOS/Wine source 也不能作為 Windows `WRITE_DISCARD` 無 stall、必然 r
 
 ### 11.1 已知工作量
 
-- Board map：237 bytes。
-- Cell ring：1,890 bytes。
+- 16-bit board：945 × 2 = 1,890 bytes（flags 與 NEXT 共存於每格）。
+- （不再配置獨立 Cell ring）。
 - 最大 instance upload：945 × 16 = 15,120 bytes。
 - Cube VB：576 bytes。
 - Cube IB：72 bytes。
@@ -780,7 +736,7 @@ Game reset 的清零量只有幾 KB 且低頻發生。標準 `memset` 是正確 
 
 CPU 使用 QPC 分段量測：
 - game_step；
-- Cell ring iteration / instance staging；
+- NEXT-chain iteration / instance staging；
 - Map + memcpy + Unmap；
 - D3D draw submission；
 - Present duration。
@@ -831,7 +787,7 @@ GL_snack/
 
 ### 12.2 Header boundaries
 
-- `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；定義 Cell、SnakePath、Board/Game enums、GameState 與純 C API。不可 include Windows/D3D/DXGI。
+- `game.h`：只 include `<stdbool.h>`、`<stdint.h>`；定義 Cell、（已移除 SnakePath；蛇鏈儲存於 board NEXT 欄位）、Board/Game enums、GameState 與純 C API。不可 include Windows/D3D/DXGI。
 - `math3d.h`：只定義 Vec3/Mat4 與純數學 API。
 - `renderer_d3d11.h`：定義 COM-owning Renderer、GPU ABI structs、renderer functions。
 - `main_win32.c`：定義 App、WndProc、QPC/message loop。
@@ -904,31 +860,31 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 
 ## 13. 測試與驗收矩陣
 
-### 13.1 Board map
+### 13.1 16-bit board cell
 
-- 測 index 0、34、35、944 的 byte/shift。
-- 四個 cell 共用同一 byte，更新其中一格不改變其他三格。
-- 最後一 byte 高 6 bits 恆為 0。
-- bounds check 在索引之前。
-- INVALID 無法由正常 setter 寫入。
-- 隨機 set/get 對照 reference array。
-- Board SNAKE count 等於 snake.length；BERRY 數等於 has_berry。
+- _Static_assert 拒絕 BOARD_CELLS > 16383，並允許 BOARD_CELLS == 16383。
+- NEXT 編碼 0/null、1/index 0、16383/index 16382 正確。
+- bit 0/bit 1/NEXT 欄位互不覆寫；更新 flags 保留 NEXT，更新 NEXT 保留 flags。
+- 非蛇格 NEXT 必須為 0；head NEXT 必須為 0。
+- 不得同時設定 SNAKE 與 BERRY。
+- bounds check 在 index 計算與 board access 之前。
+- 隨機 word encode/decode 與 reference model 對照。
+- SNAKE count 等於 length；BERRY count 等於 has_berry。
 
-### 13.2 Cell ring
+### 13.2 NEXT-linked snake chain
 
-- 起始 length=3，tail/body/head 順序正確。
-- head index 在陣列末端 wrap 到 0。
-- tail index 計算和逐節 iterator 正確。
-- length=1 一般移動。
+- 起始 length=3，tail/body/head 遍歷順序正確。
+- index 0 與最大合法 index 16382 的 NEXT 編碼正確。
+- tail→head 遍歷恰好 length 節，最後抵達 head 且 head NEXT=null。
+- length=1 一般移動不留下 stale link。
 - 長度 2 的一般移動。
 - 90° 轉向與連續多次轉向。
-- 非成長時 tail 釋放。
-- next cell 正好等於 tail 的允許情況。
+- 非成長時 tail successor 先保存、舊 tail 清除。
+- next cell 正好等於 tail 的允許情況，不形成 cycle。
 - next cell 正好等於 body 中段時必須碰撞。
 - growth 時 tail 不動、length 增 1。
-- length 945 時合法 tail overwrite。
-- 環狀陣列 active cells 無重複、相鄰距離正確。
-- 每個 active ring cell 與 Board map SNAKE 狀態一致。
+- length=BOARD_CELLS 時合法 tail overwrite。
+- active chain 無重複、相鄰距離正確；所有非蛇格 NEXT 均為 null。
 
 ### 13.3 Game rules
 
@@ -992,8 +948,8 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 
 ## 14. 手寫實作順序
 
-1. 建立純 C `game.h` 與 `game.c`：Board map、Cell ring、初始化/reset、方向 queue、step、berry/RNG。
-2. 寫 Board map tests 與 Cell ring edge-case tests。
+1. 建立純 C `game.h` 與 `game.c`：16-bit board cell helpers、NEXT-linked snake chain、初始化/reset、方向 queue、step、berry/RNG。
+2. 寫 16-bit cell encode/decode tests 與 NEXT-chain edge-case tests。
 3. 寫線性 reference model 和 randomized differential tests；先完成全部 game core 測試。
 4. 建立 `math3d.h/.c`，測 row-vector、look-at LH、orthographic LH。
 5. 建立 Win32 App/WndProc/QPC message loop；此時不建立 D3D。
@@ -1012,8 +968,10 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - 不恢復 turn-run chain 作為正式路徑資料。
 - 不同時保存 Cell ring 與第二份正式蛇身路徑 cache。
 - 不讓 renderer/GPU buffer 成為遊戲狀態真實來源。
-- 不用 2-bit Board map 取代 Cell ring 的有序路徑用途。
-- 不使用 C bit-field 定義 packed Board layout。
+- 不得另存 Cell ring 或第二份正式蛇身路徑 cache；board cell NEXT chain 是唯一蛇身拓撲來源。
+- 不得恢復獨立 2-bit occupancy map；flags 與 NEXT 必須共存於單一 16-bit cell word。
+- 不用 2-bit 16-bit board 取代 Cell ring 的有序路徑用途。
+- 不使用 C bit-field 定義 16-bit board cell layout；必須使用明確 mask/shift。
 - 不略過 tail exception 的 growth 差異。
 - 不使用全域 rand/srand 或 modulo-biased berry selection。
 - 不用 REP STOS/SSE/AVX2 取代標準 memset，除非實測證明有必要且有可攜 fallback。
@@ -1193,7 +1151,8 @@ Microsoft Learn（頁面未列個人作者；發布者 Microsoft）：
 
 ## 17. 最終決策
 
-- 遊戲資料：**2-bit Board map + Cell circular ring**。
+- 遊戲資料：**單一 16-bit board cell array（snake flag + berry flag + 14-bit NEXT index）**。
+- Board 容量：`BOARD_CELLS <= 16383`，由 `_Static_assert` 編譯期強制；NEXT=0 保留為 null。
 - 棋盤：**35 × 27 矩形**，不強迫 2^n 正方形。
 - Reset：整個純資料 GameState 使用標準 `memset` 清零，保留並遞增 render revision；不寫手工 x86 SIMD 清零。
 - D3D：D3D11.1 runtime/interface；strict FL11_1，明確 opt-in FL11_0 compatibility。
