@@ -28,9 +28,9 @@
 |---|---|---|
 | 0 | SNAKE | 此格是否被蛇佔據 |
 | 1 | BERRY | 此格是否被 berry 佔據 |
-| 2..15 | NEXT | 蛇鏈下一格的編碼 index；0 表示 null，非 0 值代表實際 board index + 1 |
+| 2..15 | NEXT | 蛇鏈下一格的零起算 board index；0x3FFF 表示 unset，其餘值直接表示 index |
 
-蛇鏈方向固定為 **tail → … → head**。每個蛇節的 NEXT 指向下一個更靠近 head 的蛇節；head 的 NEXT=0。GameState.head_index 與 tail_index 保存實際零起算 board index。
+蛇鏈方向固定為 **tail → … → head**。每個蛇節的 NEXT 指向下一個更靠近 head 的蛇節；head 的 NEXT=0x3FFF（unset）。GameState.head_index 與 tail_index 保存實際零起算 board index。
 
 這讓 occupancy、berry 與蛇身拓撲共用同一個 16-bit cell。蛇節座標不另存 ring；遍歷時從 tail index 沿 NEXT 解碼至 head。一般移動只需更新尾端/頭端少數 cell words。
 
@@ -45,14 +45,15 @@ enum {
     CELL_SNAKE_MASK = 0x0001u,
     CELL_BERRY_MASK = 0x0002u,
     CELL_NEXT_SHIFT = 2u,
-    CELL_NEXT_MASK = 0xFFFCu
+    CELL_NEXT_MASK = 0xFFFCu,
+    CELL_INDEX_UNSET = 0x3FFFu
 };
 _Static_assert(BOARD_W > 0 && BOARD_H > 0, "board dimensions must be positive");
-_Static_assert(BOARD_CELLS <= 0x3FFF, "board cell count exceeds 14-bit next-index capacity");
+_Static_assert(BOARD_CELLS <= CELL_INDEX_UNSET, "board cell count exceeds 14-bit index capacity");
 _Static_assert(BOARD_W <= 256 && BOARD_H <= 256, "Cell coordinates must fit uint8_t");
 ```
 
-NEXT 欄位可表示 14-bit 數值 0..16383。0 保留為 null，因此有效下一格編碼為 1..16383，對應實際 board index 0..16382。故 BOARD_CELLS 最大為 2^14-1 = 16383，不能設為 16384。此限制由編譯期 _Static_assert 強制。
+NEXT 欄位可表示 14-bit 數值 0..16383；0x3FFF（16383）專用作 unset，因此有效 board index 為 0..16382。BOARD_CELLS 最大為 2^14-1 = 16383，不能設為 16384。編譯期 _Static_assert 強制此上限；berry_index 使用相同的 0x3FFF unset sentinel。
 
 座標仍可用 2-byte Cell 作為 API/renderer 暫存型別，但它不是第二份蛇身儲存結構：
 
@@ -75,14 +76,17 @@ typedef uint16_t BoardCell;
 #define BOARD_CELL_BERRY_MASK ((uint16_t)0x0002u)
 #define BOARD_CELL_NEXT_SHIFT 2u
 #define BOARD_CELL_NEXT_MASK  ((uint16_t)0xFFFCu)
+#define BOARD_INDEX_UNSET      ((uint16_t)0x3FFFu)
+#define BOARD_CELL_NEXT_UNSET  ((uint16_t)(BOARD_INDEX_UNSET << BOARD_CELL_NEXT_SHIFT))
 ```
 
 - bit 0 是 SNAKE flag；bit 1 是 BERRY flag。
-- (word & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT 是 NEXT 編碼。
-- NEXT 編碼 0 是 null；非 0 編碼 n 對應實際 board index n-1。
+- (word & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT 是 NEXT index。
+- NEXT=0x3FFF 表示 unset；其他值就是實際零起算 board index，不做 +1/-1 轉換。
 - 有效狀態不可同時設定 SNAKE 與 BERRY。
-- 非蛇格的 NEXT 必須為 0；head 的 NEXT 也必須為 0。
-- 編碼前必須確認 next_index < BOARD_CELLS，再儲存 next_index+1。
+- 非蛇格的 NEXT 必須為 BOARD_INDEX_UNSET；head 的 NEXT 也必須為 BOARD_INDEX_UNSET。
+- 每個空格都必須初始化為 BOARD_CELL_NEXT_UNSET（即 0xFFFC），不可把全零 word 當作空格；全零 NEXT 代表蛇鏈指向 board[0]。
+- 設定 NEXT 前必須確認 next_index < BOARD_CELLS 且 next_index != BOARD_INDEX_UNSET。BOARD_CELLS <= 16383 保證 sentinel 不會是合法 index。berry_index 同樣直接存 index，無 berry 時設為 BOARD_INDEX_UNSET；BERRY flag 與 berry_index 必須互相一致。
 
 ### 2.2 Index 與 NEXT helpers
 
@@ -97,22 +101,23 @@ static bool game_cell_is_berry(uint16_t word);
 static void game_board_clear(GameState *g);
 ```
 
-NEXT decode 只有在欄位非 0 時才可使用；encode 要求 next_index < BOARD_CELLS，回傳 (next_index+1)<<2。所有 helper 封裝在 game.c。座標未通過 bounds check 前，不得計算 index 或讀寫 board。更新 flags 時必須保留其他有效欄位；清除蛇尾時同時清除 SNAKE 與 NEXT，不能留下 stale link。
+NEXT decode 回傳欄位原值；回傳 BOARD_INDEX_UNSET 即表示無 link。encode 要求 next_index < BOARD_CELLS 且不等於 sentinel，回傳 next_index << BOARD_CELL_NEXT_SHIFT。game_board_clear 必須逐格寫入 BOARD_CELL_NEXT_UNSET，不能只 memset(board, 0, ...)。所有 helper 封裝在 game.c。座標未通過 bounds check 前，不得計算 index 或讀寫 board。更新 flags 時必須保留其他有效欄位；清除蛇尾時同時清除 SNAKE 並將 NEXT 設為 sentinel，不能留下 stale link。
 
 ## 3. Snake linked chain stored in board cells
 
 ### 3.1 Chain order 與 index
 
-蛇鏈由 tail 指向 head。每個蛇節的 NEXT 欄位儲存下一個蛇節的 index+1；tail 的 NEXT 指向第二節，head 的 NEXT 為 null（0）。GameState 保存實際零起算的 tail_index、head_index 與 length。
+蛇鏈由 tail 指向 head。每個非 head 蛇節的 NEXT 欄位直接儲存下一個蛇節的零起算 index；tail 的 NEXT 指向第二節，head 的 NEXT 為 BOARD_INDEX_UNSET。GameState 保存實際零起算的 tail_index、head_index 與 length。
 
 ```c
-uint16_t encoded = (board[index] & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT;
-if (encoded != 0u) {
-    uint16_t next_index = (uint16_t)(encoded - 1u);
+uint16_t next_index =
+    (uint16_t)((board[index] & BOARD_CELL_NEXT_MASK) >> BOARD_CELL_NEXT_SHIFT);
+if (next_index != BOARD_INDEX_UNSET) {
+    /* next_index is already the zero-based board index. */
 }
 ```
 
-遍歷時先讀取目前 cell 的 NEXT 編碼，再解碼下一格。恰好遍歷 length 節後必須抵達 head_index，且 head 的 NEXT 必須為 0。任何非零 NEXT 解碼後都必須小於 BOARD_CELLS。
+遍歷時先讀取目前 cell 的 NEXT 編碼，再解碼下一格。恰好遍歷 length 節後必須抵達 head_index，且 head 的 NEXT 必須為 sentinel。非 sentinel NEXT 值就是下一個 index，且必須小於 BOARD_CELLS。
 
 ### 3.2 更新規則
 
@@ -120,12 +125,12 @@ if (encoded != 0u) {
 
 **一般移動、不成長：**
 
-- **length==1：** old head 同時是 old tail。將原 head word 清為 0，再將 next cell 設為 SNAKE、NEXT=null，並令 head_index=tail_index=next_index。這個分支到此結束；不得建立舊 head 到新 head 的 link。
+- **length==1：** old head 同時是 old tail。將原 head word 清為 BOARD_CELL_NEXT_UNSET，再將 next cell 設為 SNAKE、NEXT=sentinel，並令 head_index=tail_index=next_index。這個分支到此結束；不得建立舊 head 到新 head 的 link。
 - **length>1：**
   1. 先讀取 old tail word 的 NEXT，解碼並保存 new_tail_index；它必須存在且小於 BOARD_CELLS。
   2. 清除 old tail 的 SNAKE 與 NEXT；若 next_index 正好是 old_tail，該格之後再設為新 head。
-  3. 將 old head 的 NEXT 設為 next_index+1，保留 old head 的 SNAKE flag。
-  4. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 0。
+  3. 將 old head 的 NEXT 設為 next_index（直接 index），保留 old head 的 SNAKE flag。
+  4. 將 next cell 設為 SNAKE、清除 BERRY，並將 NEXT 設為 sentinel。
   5. 更新 head_index=next_index、tail_index=new_tail_index；length 不變。
 
 **成長：**
@@ -149,8 +154,8 @@ if (encoded != 0u) {
 5. 相鄰蛇節的 Manhattan distance 恰為 1。
 6. 所有蛇節座標互不重複。
 7. head 的 NEXT 為 0；每個非 head 蛇節的 NEXT 指向下一個有效蛇節。
-8. SNAKE flag 數量恰等於 length；BERRY flag 數量恰等於 has_berry。
-9. 非蛇格 NEXT 必須為 0；任何 cell 不得同時有 SNAKE 與 BERRY。
+8. SNAKE flag 數量恰等於 length；BERRY flag 數量為 0 或 1，且與 berry_index 是否為 sentinel 一致。
+9. 非蛇格 NEXT 必須為 sentinel；任何 cell 不得同時有 SNAKE 與 BERRY。
 
 ### 3.4 Renderer 讀取介面
 
@@ -184,11 +189,10 @@ struct GameState {
     uint16_t head_index;
     uint16_t tail_index;
     uint16_t length;
-    Cell berry_cell;
+    uint16_t berry_index; /* BOARD_INDEX_UNSET means no berry */
     Direction direction;
     Direction pending_direction;
     uint8_t has_pending_direction;
-    uint8_t has_berry;
     GameStatus status;
     uint32_t tick_interval_ms;
     uint32_t rng_state;
@@ -200,11 +204,11 @@ struct GameState {
 
 ### 4.2 初始狀態（新規格自行定義）
 
-- 蛇長度 3，head=(17,12)、body=(17,13)、tail=(17,14)；初始化 board index：tail=(17,14) → index 507，body=(17,13) → index 472，head=(17,12) → index 437；設定 board[507] NEXT=473、board[472] NEXT=438、board[437] NEXT=0，三格皆設 SNAKE；head_index=437、tail_index=507、length=3。
+- 蛇長度 3，head=(17,12)、body=(17,13)、tail=(17,14)；初始化 board index：tail=(17,14) → index 507，body=(17,13) → index 472，head=(17,12) → index 437；設定 board[507] NEXT=472、board[472] NEXT=437、board[437] NEXT=BOARD_INDEX_UNSET，三格皆設 SNAKE；head_index=437、tail_index=507、length=3。
 - 初始方向 DIR_UP。
 - 預設速度間隔 102 ms。
 - 第一顆 berry 從 EMPTY 格等機率選取。
-- `GAME_RUNNING`、`has_pending_direction=0`、`has_berry=1`。
+- `GAME_RUNNING`、`has_pending_direction=0`；berry spawn 成功後 `berry_index < BOARD_CELLS`。
 - 初始 `render_revision=1`。
 
 這是新規格的起始配置，不依賴也不聲稱複製舊原始碼行為。
@@ -250,7 +254,7 @@ void game_reset(GameState *g, uint32_t seed)
 
 `game_init` 對未初始化物件不讀舊 revision：先清零並呼叫同一 initializer，最後固定設為 1。`game_reset` 僅能對已初始化物件呼叫。
 
-這個清零量只有約數 KB，且只在 restart 執行。`game_initialize_fields` 必須初始化所有非 revision 欄位，且不得自行改寫 revision；`game_reset` 在該 helper 結束後最後寫入 `next_revision`。使用標準 C `memset`，不手寫 `REP STOSQ`、SSE 或 AVX2。編譯器/UCRT 會依目標與最佳化選擇實作；沒有針對實際 UCRT64 build 的組合語言與量測，就不能聲稱手寫指令較快。reset 後必須重設所有有效 metadata 與 16-bit board cells、PRNG 與狀態旗標；整個 GameState 清零可讓 inactive ring slots 也有確定內容，但 correctness 不得依賴 inactive slots 的舊值。
+這個清零量只有約數 KB，且只在 restart 執行。`game_initialize_fields` 必須初始化所有非 revision 欄位，且不得自行改寫 revision；`game_reset` 在該 helper 結束後最後寫入 `next_revision`。使用標準 C `memset`，不手寫 `REP STOSQ`、SSE 或 AVX2。編譯器/UCRT 會依目標與最佳化選擇實作；沒有針對實際 UCRT64 build 的組合語言與量測，就不能聲稱手寫指令較快。reset 後必須重設所有有效 metadata 與 16-bit board cells、PRNG 與狀態旗標。由於空格的 NEXT 必須是 sentinel，initializer 必須在 memset 後呼叫 game_board_clear 逐格填入 BOARD_CELL_NEXT_UNSET；不得把 memset 後的全零 board 當成合法空棋盤。
 
 `render_revision` 必須改變，讓 Renderer 在下一次 render 重建 instance list。清零不是安全抹除或密碼學 zeroization。
 
@@ -261,13 +265,13 @@ void game_reset(GameState *g, uint32_t seed)
 1. 若不是 GAME_RUNNING，返回。
 2. 取得 candidate direction：有 pending input 就使用該方向，否則沿用目前方向。確認其有效且不是反方向。
 3. 由 head_index 轉成 Cell，計算 next Cell；先檢查 bounds，禁止 uint8_t wraparound，再轉成 next_index。
-4. 讀取 target_word。若 SNAKE/BERRY 同時為 1，或非蛇格的 NEXT 非 0，視為狀態損毀並停止；不得開始 commit。
+4. 讀取 target_word。若 SNAKE/BERRY 同時為 1，或非蛇格的 NEXT 不為 sentinel，或 BERRY flag 與 berry_index 不一致，視為狀態損毀並停止；不得開始 commit。
 5. will_grow = game_cell_is_berry(target_word)。
 6. 若 target_word 有 SNAKE flag，只允許 !will_grow 且 next_index==tail_index；其他情況 GAME_OVER，不修改 board。
 7. 若 length>1，先保存 old tail word 並解碼 old_tail_successor；驗證 successor 存在且在 bounds 內。若 length==1，不解碼 successor。
 8. Commit 一般移動或成長，嚴格依第 3.2 節順序更新 NEXT 與 flags。不得在碰撞驗證前改動任何 board word。
 9. 更新 direction，清除已消耗的 pending input。
-10. 若成長，套用速度遞增規則，並在 board 更新完成後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON、has_berry=0。
+10. 若成長，套用速度遞增規則，並在 board 更新完成後產生下一顆 berry；若沒有 EMPTY 格，設定 GAME_WON，並令 berry_index=BOARD_INDEX_UNSET。
 11. 所有視覺狀態完成後，只增加一次 render_revision。
 12. Debug/Test 執行 game_validate_invariants。
 
@@ -282,12 +286,12 @@ void game_reset(GameState *g, uint32_t seed)
 
 ### 4.7 Berry selection
 
-只將 SNAKE=0 且 BERRY=0 的格視為 EMPTY；這些格的 NEXT 必須為 0。採兩次 board scan：
+只將 SNAKE=0 且 BERRY=0 的格視為 EMPTY；這些格的 NEXT 必須為 sentinel。採兩次 board scan：
 
 1. 計算 EMPTY cell 數 `empty_count`。
-2. 若為 0，清除 `has_berry` 並回傳 false。
+2. 若為 0，令 `berry_index=BOARD_INDEX_UNSET` 並回傳 false。
 3. 用 unbiased bounded RNG 產生 `k ∈ [0, empty_count)`。
-4. 再掃描 board，選取第 k 個 EMPTY cell，設為 BERRY 並更新 `berry_cell/has_berry`。
+4. 再掃描 board，選取第 k 個 EMPTY cell，設定該格 BERRY flag，並將其零起算 index 寫入 `berry_index`。
 
 不可用「隨機起點後選第一格空格」當作等機率抽樣；空格的位置分布會影響結果。
 
@@ -862,19 +866,19 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 ### 13.1 16-bit board cell
 
 - _Static_assert 拒絕 BOARD_CELLS > 16383，並允許 BOARD_CELLS == 16383。
-- NEXT 編碼 0/null、1/index 0、16383/index 16382 正確。
+- NEXT sentinel 16383/unset、NEXT 0/index 0、NEXT 16382/index 16382 正確；不允許把 sentinel 當作 index。
 - bit 0/bit 1/NEXT 欄位互不覆寫；更新 flags 保留 NEXT，更新 NEXT 保留 flags。
-- 非蛇格 NEXT 必須為 0；head NEXT 必須為 0。
+- 空格、非蛇格與 head 的 NEXT 必須為 sentinel；空 board 初始化後每個 word 應為 0xFFFC。
 - 不得同時設定 SNAKE 與 BERRY。
 - bounds check 在 index 計算與 board access 之前。
 - 隨機 word encode/decode 與 reference model 對照。
-- SNAKE count 等於 length；BERRY count 等於 has_berry。
+- SNAKE count 等於 length；BERRY count 為 0 或 1，且與 berry_index sentinel 狀態一致。
 
 ### 13.2 NEXT-linked snake chain
 
 - 起始 length=3，tail/body/head 遍歷順序正確。
 - index 0 與最大合法 index 16382 的 NEXT 編碼正確。
-- tail→head 遍歷恰好 length 節，最後抵達 head 且 head NEXT=null。
+- tail→head 遍歷恰好 length 節，最後抵達 head 且 head NEXT=sentinel。
 - length=1 一般移動不留下 stale link。
 - 長度 2 的一般移動。
 - 90° 轉向與連續多次轉向。
@@ -883,7 +887,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - next cell 正好等於 body 中段時必須碰撞。
 - growth 時 tail 不動、length 增 1。
 - length=BOARD_CELLS 時合法 tail overwrite。
-- active chain 無重複、相鄰距離正確；所有非蛇格 NEXT 均為 null。
+- active chain 無重複、相鄰距離正確；所有非蛇格 NEXT 均為 sentinel。
 
 ### 13.3 Game rules
 
@@ -903,7 +907,7 @@ Runtime shader path 以 executable directory 為基準。完成後在乾淨 Wind
 - status、direction、length；
 - tail→head 完整 cell sequence；
 - 所有 board states；
-- berry cell/has_berry；
+- berry_index 與 board BERRY flag；
 - collision/win tick；
 - reset 後狀態與 revision 行為。
 
@@ -1148,8 +1152,8 @@ Microsoft Learn（頁面未列個人作者；發布者 Microsoft）：
 
 ## 17. 最終決策
 
-- 遊戲資料：**單一 16-bit board cell array（snake flag + berry flag + 14-bit NEXT index）**。
-- Board 容量：`BOARD_CELLS <= 16383`，由 `_Static_assert` 編譯期強制；NEXT=0 保留為 null。
+- 遊戲資料：**單一 16-bit board cell array（snake flag + berry flag + 14-bit direct NEXT index）**；berry 位置由 uint16_t berry_index 保存。
+- Board 容量：`BOARD_CELLS <= 16383`，由 `_Static_assert` 編譯期強制；NEXT 與 berry_index 均以 0x3FFF 表示 unset，合法 index 為 0..16382。
 - 棋盤：**35 × 27 矩形**，不強迫 2^n 正方形。
 - Reset：整個純資料 GameState 使用標準 `memset` 清零，保留並遞增 render revision；不寫手工 x86 SIMD 清零。
 - D3D：D3D11.1 runtime/interface；strict FL11_1，明確 opt-in FL11_0 compatibility。
